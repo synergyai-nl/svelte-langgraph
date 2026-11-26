@@ -15,6 +15,10 @@ export interface AIMessage extends BaseMessage {
 	/** A reply the user stopped before it finished. Client-only: the server never
 	 *  stored it, and the next action clears it. */
 	stopped?: boolean;
+	/** The tools this message calls, when it calls any. A call's answer is the `ToolMessage`
+	 *  whose `id` is the call's `id`. Ids and names only: arguments can be large and arrive with
+	 *  the answer, as its `payload`. */
+	toolCalls?: { id: string; name: string }[];
 }
 
 export interface UserMessage extends BaseMessage {
