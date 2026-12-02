@@ -429,6 +429,94 @@ async def test_phase_only_submit_without_marker_still_regenerates(
     )
 
 
+def _state_only(thread_config: RunnableConfig) -> RunnableConfig:
+    """The thread's config with the `state_only_submit` marker set."""
+    return RunnableConfig(
+        configurable={
+            **thread_config.get("configurable", {}),
+            "state_only_submit": True,
+        }
+    )
+
+
+QUESTION_ID = "human-question-1"
+
+
+def _question() -> HumanMessage:
+    return HumanMessage(content="Weather in London?", id=QUESTION_ID)
+
+
+def _tool_call_turn() -> list:
+    """A question, the model's tool call, and the tool result."""
+    return [
+        _question(),
+        AIMessage(
+            content="",
+            id="ai-tool-call-1",
+            tool_calls=[
+                {"id": "call_1", "name": "get_weather", "args": {"city": "London"}}
+            ],
+        ),
+        ToolMessage(
+            content="It's always sunny in London!",
+            tool_call_id="call_1",
+            name="get_weather",
+            id="tool-result-1",
+        ),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_tool_result_last_reaches_model(
+    agent, thread_config: RunnableConfig, mock_completion_optional
+):
+    """A run cut off after a tool result leaves a ToolMessage last. Retry
+    resends the question with the same id, which replaces it in place, so
+    the tail stays the tool result. phase_gate lets that run reach the model,
+    which answers the open turn.
+    """
+    from tests.conftest import make_completion_response
+
+    await agent.ainvoke({"messages": _tool_call_turn()}, _state_only(thread_config))
+    assert mock_completion_optional.call_count == 0
+
+    mock_completion_optional.side_effect = [
+        make_completion_response("It is sunny in London.")
+    ]
+    result = await agent.ainvoke({"messages": [_question()]}, thread_config)
+
+    assert mock_completion_optional.call_count == 1
+    messages = result["messages"]
+    assert [type(m) for m in messages] == [
+        HumanMessage,
+        AIMessage,
+        ToolMessage,
+        AIMessage,
+    ]
+    assert messages[0].id == QUESTION_ID
+    assert messages[-1].content == "It is sunny in London."
+
+
+@pytest.mark.asyncio
+async def test_ai_message_last_ends_run(
+    agent, thread_config: RunnableConfig, mock_completion_optional
+):
+    """A turn that already has an answer stays answered: resending the
+    question with the same id leaves an AI message last, and the run ends
+    without a model call.
+    """
+    answered = [
+        *_tool_call_turn(),
+        AIMessage(content="It is sunny in London.", id="ai-answer-1"),
+    ]
+    await agent.ainvoke({"messages": answered}, _state_only(thread_config))
+
+    result = await agent.ainvoke({"messages": [_question()]}, thread_config)
+
+    assert mock_completion_optional.call_count == 0
+    assert [m.id for m in result["messages"]] == [m.id for m in answered]
+
+
 @pytest.mark.asyncio
 async def test_invalid_phase_rejected_then_recoverable(
     agent, thread_config: RunnableConfig, mock_completion_optional
