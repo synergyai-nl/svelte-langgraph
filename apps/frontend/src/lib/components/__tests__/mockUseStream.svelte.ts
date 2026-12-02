@@ -25,6 +25,8 @@ let _isThreadLoading = $state(false);
 let _error = $state<unknown>(null);
 let _values = $state<Record<string, unknown>>({});
 let _metadata = $state<Record<string, MockMessageMetadata>>({});
+// Ids of messages still streaming (see `setUnfinished`). Not state: only `stop` reads it.
+let _unfinished: string[] = [];
 
 export const mockStream = {
 	get messages() {
@@ -45,8 +47,13 @@ export const mockStream = {
 	get submit() {
 		return mockStreamCallbacks.submit;
 	},
+	// As the SDK's `stop()` does, drops the run's unfinished messages before it stops the run.
 	get stop() {
-		return mockStreamCallbacks.stop;
+		return () => {
+			if (_isLoading) _messages = _messages.filter((m) => !_unfinished.includes(m.id as string));
+			_unfinished = [];
+			return mockStreamCallbacks.stop();
+		};
 	}
 };
 
@@ -89,6 +96,11 @@ export function setMessages(msgs: Record<string, unknown>[]) {
 	_messages = [...msgs];
 }
 
+/** Marks messages as still streaming: `stop()` drops them. Every other message has finished. */
+export function setUnfinished(...ids: string[]) {
+	_unfinished = ids;
+}
+
 export function setIsLoading(val: boolean) {
 	_isLoading = val;
 }
@@ -112,6 +124,7 @@ export function resetMock() {
 	_error = null;
 	_values = {};
 	_metadata = {};
+	_unfinished = [];
 	channelListeners.length = 0;
 	mockStreamCallbacks.submit = () => {};
 	mockStreamCallbacks.stop = () => {};

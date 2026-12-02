@@ -33,6 +33,9 @@
 		}
 	}
 
+	// A stopped reply was never stored: no checkpoint to regenerate from, no run to rate.
+	let stopped = $derived(message.type === 'ai' && message.stopped === true);
+
 	// A pending/failed rating must stay legible after the pointer leaves — see
 	// the focus-within/touch classes below for the other two visibility gaps
 	// (keyboard navigation, devices with no hover at all).
@@ -76,7 +79,7 @@
 		</TooltipContent>
 	</Tooltip>
 
-	{#if onRegenerate}
+	{#if onRegenerate && !stopped}
 		<Tooltip>
 			<TooltipTrigger>
 				<Button
@@ -95,9 +98,11 @@
 		</Tooltip>
 	{/if}
 
-	<FeedbackButtons
-		onSubmit={onFeedback}
-		available={feedbackAvailable}
-		bind:status={feedbackStatus}
-	/>
+	{#if !stopped}
+		<FeedbackButtons
+			onSubmit={onFeedback}
+			available={feedbackAvailable}
+			bind:status={feedbackStatus}
+		/>
+	{/if}
 </div>

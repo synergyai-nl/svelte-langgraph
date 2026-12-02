@@ -12,6 +12,9 @@ export interface AIMessage extends BaseMessage {
 	/** Carries the producing run the backend stamps on, so /feedback can
 	 *  score its trace. Absent while streaming and on pre-stamp answers. */
 	rateable?: boolean;
+	/** A reply the user stopped before it finished. Client-only: the server never
+	 *  stored it, and the next action clears it. */
+	stopped?: boolean;
 }
 
 export interface UserMessage extends BaseMessage {

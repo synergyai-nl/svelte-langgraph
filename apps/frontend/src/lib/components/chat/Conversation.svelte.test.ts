@@ -53,6 +53,21 @@ function renderConversation(overrides: Record<string, unknown> = {}) {
 	});
 }
 
+/** Render with the `children` or `empty` snippet and hand back the api it receives. */
+function renderForApi(slot: 'children' | 'empty' = 'children') {
+	let api: ConversationApi | undefined;
+	const snippet = createRawSnippet<[ConversationApi]>((getApi) => {
+		api = getApi();
+		return { render: () => '<div data-testid="api-probe"></div>' };
+	});
+	const ctx = makeContext({ client: makeMockClient(), assistantId: 'assistant-1' });
+	const result = render(LangGraphHost, {
+		props: { ctx, component: Conversation, threadId: 'test-123', [slot]: snippet }
+	});
+	if (!api) throw new Error('the snippet did not render');
+	return { api, unmount: result.unmount };
+}
+
 beforeEach(() => {
 	mockModule.resetMock();
 	threadsGetMock.mockReset().mockResolvedValue({ metadata: {} });
@@ -189,13 +204,22 @@ describe('Conversation', () => {
 			});
 		});
 
-		test('partial messages are preserved after stopping', async () => {
-			const user = userEvent.setup();
+		/** A run that streams `Partial response` (unfinished) after the user's `Hello`. */
+		function streamPartialReply() {
 			mockModule.mockStreamCallbacks.submit = vi.fn(() => {
-				mockModule.setMessages([{ type: 'ai', content: 'Partial response', id: 'ai-1' }]);
+				mockModule.setMessages([
+					{ type: 'human', content: 'Hello', id: 'user-1' },
+					{ type: 'ai', content: 'Partial response', id: 'ai-1' }
+				]);
+				mockModule.setUnfinished('ai-1');
 				mockModule.setIsLoading(true);
 			});
 			mockModule.mockStreamCallbacks.stop = vi.fn(() => mockModule.setIsLoading(false));
+		}
+
+		test('the partial reply stays, labelled Stopped, with no rating or Regenerate', async () => {
+			const user = userEvent.setup();
+			streamPartialReply();
 
 			renderConversation();
 			await user.type(screen.getByPlaceholderText('Ask your agent…'), 'Hello');
@@ -205,9 +229,102 @@ describe('Conversation', () => {
 
 			await user.click(within(document.getElementById('input_form')!).getByRole('button'));
 
-			await waitFor(() => {
-				expect(screen.getByText('Partial response')).toBeInTheDocument();
+			await waitFor(() => expect(screen.getByRole('textbox')).not.toBeDisabled());
+			// The stream dropped it: what shows is the copy kept at Stop.
+			expect(mockModule.mockStream.messages.map((m) => m.id)).toEqual(['user-1']);
+			const reply = screen.getByText('Partial response').closest('[role="group"]') as HTMLElement;
+			expect(within(reply).getByTestId('message-stopped')).toHaveTextContent(
+				m.slg_chat_reply_stopped()
+			);
+			await user.hover(reply);
+			expect(within(reply).queryByTitle(/good response/i)).not.toBeInTheDocument();
+			expect(within(reply).queryByTitle(/regenerate/i)).not.toBeInTheDocument();
+		});
+
+		test('the stopped reply is marked stopped and not rateable', () => {
+			streamPartialReply();
+			const { api } = renderForApi();
+
+			api.submit('Hello');
+			api.stop();
+
+			expect(api.messages).toEqual([
+				expect.objectContaining({ type: 'user', id: 'user-1' }),
+				expect.objectContaining({ type: 'ai', id: 'ai-1', text: 'Partial response', stopped: true })
+			]);
+			expect(api.messages[1]).not.toHaveProperty('rateable', true);
+		});
+
+		test('the next send clears the stopped reply, and waits for its own answer', () => {
+			streamPartialReply();
+			const { api } = renderForApi();
+			api.submit('Hello');
+			api.stop();
+			expect(api.messages.map((m) => m.id)).toEqual(['user-1', 'ai-1']);
+
+			const asked = [
+				{ type: 'human', content: 'Hello', id: 'user-1' },
+				{ type: 'human', content: 'Again', id: 'user-2' }
+			];
+			mockModule.mockStreamCallbacks.submit = vi.fn(() => {
+				mockModule.setMessages(asked);
+				mockModule.setIsLoading(true);
 			});
+			api.submit('Again');
+
+			expect(api.messages.map((m) => m.id)).toEqual(['user-1', 'user-2']);
+			expect(api.finalAnswerStarted).toBe(false);
+			// Counted with the stopped reply, the new answer would not be the first one past it.
+			mockModule.setMessages([...asked, { type: 'ai', content: 'New answer', id: 'ai-2' }]);
+			expect(api.finalAnswerStarted).toBe(true);
+		});
+
+		test('a reply that finished before Stop shows once, and is not marked stopped', () => {
+			mockModule.mockStreamCallbacks.submit = vi.fn(() => {
+				mockModule.setMessages([
+					{ type: 'human', content: 'Weather?', id: 'user-1' },
+					{
+						type: 'ai',
+						content: 'Let me check.',
+						id: 'ai-1',
+						tool_calls: [{ id: 'call-1', name: 'get_weather', args: { city: 'Delft' } }]
+					},
+					{
+						type: 'tool',
+						content: 'Sunny',
+						id: 'tool-1',
+						tool_call_id: 'call-1',
+						name: 'get_weather'
+					},
+					{ type: 'ai', content: 'It is sun', id: 'ai-2' }
+				]);
+				mockModule.setUnfinished('ai-2');
+				mockModule.setIsLoading(true);
+			});
+			mockModule.mockStreamCallbacks.stop = vi.fn(() => mockModule.setIsLoading(false));
+			const { api } = renderForApi();
+
+			api.submit('Weather?');
+			api.stop();
+
+			expect(api.messages.map((m) => [m.id, m.type === 'ai' && m.stopped === true])).toEqual([
+				['user-1', false],
+				['ai-1', false],
+				['call-1', false],
+				['ai-2', true]
+			]);
+		});
+
+		test('a remount forgets the stopped reply', () => {
+			streamPartialReply();
+			const first = renderForApi();
+			first.api.submit('Hello');
+			first.api.stop();
+			expect(first.api.messages.map((m) => m.id)).toEqual(['user-1', 'ai-1']);
+			first.unmount();
+
+			const { api } = renderForApi();
+			expect(api.messages.map((m) => m.id)).toEqual(['user-1']);
 		});
 
 		test('input is re-enabled after stopping', async () => {
@@ -624,27 +741,12 @@ describe('Conversation', () => {
 	});
 
 	describe('submit without text', () => {
-		/** Render with the `children` or `empty` snippet and hand back the api it receives. */
-		function renderForApi(slot: 'children' | 'empty' = 'children') {
-			let api: ConversationApi | undefined;
-			const snippet = createRawSnippet<[ConversationApi]>((getApi) => {
-				api = getApi();
-				return { render: () => '<div data-testid="api-probe"></div>' };
-			});
-			const ctx = makeContext({ client: makeMockClient(), assistantId: 'assistant-1' });
-			render(LangGraphHost, {
-				props: { ctx, component: Conversation, threadId: 'test-123', [slot]: snippet }
-			});
-			if (!api) throw new Error('the snippet did not render');
-			return api;
-		}
-
 		test('a submit that fails before its run starts lands in error', async () => {
 			// The stream rejects when setting up the thread fails, before any run starts.
 			mockModule.mockStreamCallbacks.submit = vi.fn(async () => {
 				throw new Error('Thread setup failed');
 			});
-			const api = renderForApi();
+			const { api } = renderForApi();
 
 			api.submit();
 
@@ -659,7 +761,7 @@ describe('Conversation', () => {
 				{ type: 'human', content: 'Earlier question', id: 'user-1' },
 				{ type: 'ai', content: 'Earlier answer', id: 'ai-1' }
 			]);
-			const api = renderForApi();
+			const { api } = renderForApi();
 			api.setInput('draft');
 
 			api.submit();
@@ -673,7 +775,7 @@ describe('Conversation', () => {
 			const submit = vi.fn();
 			mockModule.mockStreamCallbacks.submit = submit;
 			mockModule.setIsThreadLoading(true);
-			const api = renderForApi();
+			const { api } = renderForApi();
 
 			api.submit();
 			expect(submit).not.toHaveBeenCalled();
@@ -687,7 +789,7 @@ describe('Conversation', () => {
 			const submit = vi.fn();
 			mockModule.mockStreamCallbacks.submit = submit;
 			mockModule.setIsLoading(true);
-			const api = renderForApi();
+			const { api } = renderForApi();
 
 			api.submit();
 
@@ -699,7 +801,7 @@ describe('Conversation', () => {
 				mockModule.setError(new Error('Generation failed'));
 			});
 			// `empty` keeps the default composition, so the error card renders as for text.
-			const api = renderForApi('empty');
+			const { api } = renderForApi('empty');
 
 			api.submit();
 
@@ -711,7 +813,7 @@ describe('Conversation', () => {
 		test('an empty string is sent as a human message, not treated as no text', () => {
 			const submit = vi.fn();
 			mockModule.mockStreamCallbacks.submit = submit;
-			const api = renderForApi();
+			const { api } = renderForApi();
 
 			api.submit('');
 
@@ -724,7 +826,7 @@ describe('Conversation', () => {
 		test('text is sent as a human message and clears input', () => {
 			const submit = vi.fn();
 			mockModule.mockStreamCallbacks.submit = submit;
-			const api = renderForApi();
+			const { api } = renderForApi();
 			api.setInput('Hello');
 
 			api.submit('Hello');
@@ -740,7 +842,7 @@ describe('Conversation', () => {
 			const submit = vi.fn();
 			mockModule.mockStreamCallbacks.submit = submit;
 			mockModule.setIsThreadLoading(true);
-			const api = renderForApi();
+			const { api } = renderForApi();
 			api.setInput('Hello');
 
 			api.submit('Hello');

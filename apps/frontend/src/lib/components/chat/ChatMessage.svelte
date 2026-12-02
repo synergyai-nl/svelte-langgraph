@@ -8,6 +8,7 @@
 	import UserMessageActions from './UserMessageActions.svelte';
 	import UserMessageEdit from './UserMessageEdit.svelte';
 	import ThinkingBlock from './ThinkingBlock.svelte';
+	import * as m from '#lib/paraglide/messages.js';
 
 	interface Props {
 		message: Message;
@@ -100,6 +101,14 @@
 									</Markdown>
 								</Card.Content>
 							</Card.Root>
+						{/if}
+						{#if message.stopped}
+							<!-- Above the actions row, which is placed absolutely under what comes before it. -->
+							<p data-testid="message-stopped" class="text-muted-foreground mt-1 text-xs">
+								{m.slg_chat_reply_stopped()}
+							</p>
+						{/if}
+						{#if message.text}
 							<AIMessageActions
 								{message}
 								{isHovered}

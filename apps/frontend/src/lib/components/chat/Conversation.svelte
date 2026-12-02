@@ -67,6 +67,7 @@
 	import { SvelteMap, SvelteSet } from 'svelte/reactivity';
 	import {
 		convertThreadMessage,
+		type AIMessage,
 		findForkPoint,
 		isCancellationError,
 		createStateSync,
@@ -196,7 +197,20 @@
 		return result;
 	}
 
-	let messages = $derived(mapMessages(stream.messages));
+	// `stream.stop()` drops every message of the run that hasn't finished streaming, so a
+	// stopped reply would leave the screen at once. The current turn's AI messages are kept here
+	// at Stop and shown, marked stopped, while the stream no longer has them. The server never
+	// stored them: the next action clears this, and a remount (reload, thread switch) starts empty.
+	let stoppedReplies = $state.raw<AIMessage[]>([]);
+
+	function withStoppedReplies(converted: Message[]): Message[] {
+		if (stoppedReplies.length === 0) return converted;
+		const ids = new Set(converted.map((m) => m.id));
+		const gone = stoppedReplies.filter((m) => !ids.has(m.id));
+		return [...converted, ...gone.map((m): AIMessage => ({ ...m, stopped: true }))];
+	}
+
+	let messages = $derived(withStoppedReplies(mapMessages(stream.messages)));
 
 	// A failure outside a run (no checkpoint to fork from, a failed history read, a submit that
 	// threw before its run started) shows as a failed run does. Cleared when the next action starts.
@@ -219,9 +233,11 @@
 		!stream.isLoading || messages.filter((m) => m.type === 'ai').length > aiMessageCountAtSubmit
 	);
 
-	// Every action that starts a run calls this first: it clears the last action's error and
-	// counts the AI messages, so `final_answer_started` waits for a new one.
+	// Every action that starts a run calls this first: it clears the stopped replies and the last
+	// action's error, then counts the AI messages, so `final_answer_started` waits for a new one.
+	// The stopped replies go first: counted, they would make it wait for one reply too many.
 	function beginAction() {
+		stoppedReplies = [];
 		actionError = null;
 		aiMessageCountAtSubmit = messages.filter((m) => m.type === 'ai').length;
 	}
@@ -278,7 +294,12 @@
 		void submitHumanMessage(last_user_message);
 	}
 
+	// Keeps the AI messages after the last user message: the replies of the run being stopped.
 	function stopGeneration() {
+		if (stream.isLoading) {
+			const lastUser = messages.findLastIndex((m) => m.type === 'user');
+			stoppedReplies = messages.slice(lastUser + 1).filter((m): m is AIMessage => m.type === 'ai');
+		}
 		void stream.stop();
 	}
 
