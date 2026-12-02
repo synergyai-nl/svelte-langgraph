@@ -29,8 +29,9 @@
 		/**
 		 * Start a run. With `text`, sends it as a new user message, whatever it is: guard blank input
 		 * in the UI (`MessageComposer` does). No-op while `isLoading` or `isThreadLoading`. Clears
-		 * `input`. When the run ends before the client sees the server echo the message (e.g. a send
-		 * refused with a 401), the message leaves the list and the text goes back into `input`.
+		 * `input`. When the run ends before the client sees the server echo the message (a send
+		 * refused with a 401, or stopped first), the message leaves the list and the text goes back
+		 * into `input`, ahead of a draft typed meanwhile (as its own paragraph).
 		 *
 		 * Without `text`, starts a run with no human message (`{ messages: [] }`), for an agent that
 		 * speaks first or a backend that answers the last human message again. No-op while
@@ -43,8 +44,10 @@
 		 * field write (`sync.field(name).set(v)`, with the same value). A sent message goes again
 		 * with its first id: the server replaces a message of the same id, so a message it stored
 		 * already is not stored twice. When a refused send's text was put back in the composer,
-		 * Retry sends it only while it is unchanged (and takes it out); otherwise it clears the
-		 * error and leaves the draft. `undefined` while no action failed (a failed history load).
+		 * Retry sends it only while it is unchanged (the whole input, or its first paragraph ahead
+		 * of a draft): it takes the text out and leaves the draft. If the user changed it, Retry
+		 * clears the error and leaves `input` as it is. `undefined` while no action failed (a
+		 * failed history load).
 		 */
 		retry: (() => void) | undefined;
 		/** Stop the in-flight run. */
@@ -154,9 +157,10 @@
 				const metadata = message.response_metadata as { run_id?: unknown } | undefined;
 				if (typeof metadata?.run_id === 'string') stampedIds.add(message.id);
 			}
-			// The echo came after all: the message is the server's, so its text leaves the composer.
+			// The echo came after all: the message is the server's, so its text leaves the composer
+			// (a draft stays).
 			if (restoredSend && echoedIds.has(restoredSend.id)) {
-				if (current_input === restoredSend.text) current_input = '';
+				takeRestored();
 				restoredSend = undefined;
 				// A Retry that only cleared the error is offered again: it now resends this message.
 				// Not over a failure that came since (a field write).
@@ -314,17 +318,35 @@
 		return !echoedIds.has(id) && metadataOf(id)?.optimisticStatus === 'failed' ? id : undefined;
 	}
 
-	// A send with no echo would lose the text: put it back in the composer, unless the user has
-	// started typing something else meanwhile (Retry still sends it). An edit only hides its
-	// message, which leaves the old branch shown; its text is not put back.
+	// A send with no echo (refused, or stopped before the echo) would lose the text: it always
+	// goes back into the composer, as its own paragraph ahead of a draft typed meanwhile. A
+	// whitespace-only draft is replaced. This can land while the user types: the caret moves, and
+	// the next keystroke can go into the restored text. Sending the merged input sends one new
+	// message with a new id; if the server did store the first text (its echo comes late), both
+	// are kept. An edit only hides its message, which leaves the old branch shown; its text is
+	// not put back.
 	async function submitHumanMessage(text: string, id: string = crypto.randomUUID()) {
 		beginAction();
 		restoredSend = undefined;
 		const unechoed = await send({ kind: 'send', text, id }, text, undefined, id);
-		if (unechoed && current_input === '') {
-			current_input = text;
+		if (unechoed) {
+			current_input = current_input.trim() ? `${text}\n\n${current_input}` : text;
 			restoredSend = { id: unechoed, text };
 		}
+	}
+
+	// Takes the text `submitHumanMessage` put back out of the composer, if it is still there
+	// unchanged: the whole input, or its first paragraph ahead of a draft (the draft stays).
+	// Returns whether it did. A draft that starts with the same text and a blank line counts as
+	// the put-back text; that is the same text.
+	function takeRestored() {
+		if (!restoredSend) return false;
+		const { text } = restoredSend;
+		if (current_input === text) current_input = '';
+		else if (current_input.startsWith(`${text}\n\n`))
+			current_input = current_input.slice(text.length + 2).trim();
+		else return false;
+		return true;
 	}
 
 	function submitInput(text?: string) {
@@ -344,8 +366,10 @@
 		void run({ kind: 'run' }, { messages: [] });
 	}
 
-	// Repeats the failed action. A send whose text is no longer put back (never was, or its echo
-	// came) is resent as is. A field write is written again, as a write: no chat action starts.
+	// Repeats the failed action. A send whose text is not in the composer (the server stored it,
+	// or its echo came later) is resent as is. A send whose text is still put back, unchanged, is
+	// taken out and resent with the same id; a draft stays. If the user changed that text, Retry
+	// only clears the error. A field write is written again, as a write: no chat action starts.
 	function retry() {
 		const action = failed?.action;
 		if (!action || stream.isLoading || stream.isThreadLoading) return;
@@ -357,10 +381,8 @@
 		else if (action.kind === 'edit')
 			void handleEdit(action.message, action.text, action.id, action.forkFrom);
 		else if (restoredSend?.id !== action.id) void submitHumanMessage(action.text, action.id);
-		else if (current_input === action.text) {
-			current_input = '';
-			void submitHumanMessage(action.text, action.id);
-		} else {
+		else if (takeRestored()) void submitHumanMessage(action.text, action.id);
+		else {
 			dismissed = failed;
 			failed = undefined;
 		}

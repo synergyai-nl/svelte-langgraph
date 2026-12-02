@@ -468,9 +468,10 @@ message. The stream logs the raw error to the console, and `api.error` holds it 
 `children` composition. `MessagesList` shows a Retry button only when it gets `onRetryError`.
 `Conversation`'s default composition passes its `retry`, so a `children` composition decides for
 itself, for example no Retry while the user lacks access. When a run ends before the client sees
-the server echo the sent message (a send refused with a 401, say), the message leaves the list and
-`Conversation` puts the text back in the composer; a response lost after the server stored the
-message looks the same. An edit or regenerate that finds no checkpoint to fork from shows the same
+the server echo the sent message (a send refused with a 401, say, or stopped first), the message
+leaves the list and `Conversation` puts the text back in the composer, as its own paragraph ahead
+of a draft typed meanwhile; a response lost after the server stored the message looks the same.
+The put-back can land while the user types, and sending the merged input sends one new message. An edit or regenerate that finds no checkpoint to fork from shows the same
 error card.
 
 `api.retry()` repeats the action that failed: a send or an edit with its first message id, which
@@ -478,8 +479,8 @@ the server replaces rather than stores twice, and a regenerate, a run without te
 (`sync.field(name).set(v)`) as such. Each submit passes its own `onError`, so a failed field write
 shows its own error, and its Retry writes the field again; a field write that succeeds leaves a
 failed chat run's card and Retry as they were. Text put back in the composer is resent only while
-unchanged; otherwise Retry just clears the error (unless the server's echo arrived since: then it
-resends the message with its id and leaves the draft).
+unchanged (Retry takes it out and leaves a draft); otherwise Retry just clears the error (unless
+the server's echo arrived since: then it resends the message with its id and leaves the draft).
 Merging by id deduplicates messages, not runs: a response lost while the original run still runs
 on the server gets a second run next to it. And a message that already has an answer gets no new
 one (the demo graph ends that run without a model call); Regenerate is for a fresh answer.
@@ -498,7 +499,10 @@ or after a reload. A reply that had finished stays as it was.
 it is; `api.submit()` starts a run without one (`{ messages: [] }`), for an agent that speaks first
 or a backend that answers the last human message again. Both are a no-op while a run is active, and
 `submit()` also while the history is loading. `MessageComposer` never submits blank input; a
-composer you write yourself must check before it calls `submit`. This one omits `onEdit`/`onRegenerate`, so user
+composer you write yourself must check before it calls `submit`. During a run (`isStreaming`) its
+input stays editable and keeps focus, also after Send or Stop, so the next message can be typed;
+Stop replaces Send and Enter sends nothing. `disabled` turns input and Send off, as the default composition does while the
+history loads. This one omits `onEdit`/`onRegenerate`, so user
 messages have no Edit and AI messages no Regenerate (Copy stays).
 
 ```svelte
@@ -532,6 +536,7 @@ messages have no Edit and AI messages no Regenerate (Copy stays).
 							<MessageComposer
 								bind:value={() => api.input, (v) => api.setInput(v)}
 								isStreaming={api.isLoading}
+								disabled={api.isThreadLoading}
 								onSubmit={() => api.submit(api.input)}
 								onStop={api.stop}
 							/>
