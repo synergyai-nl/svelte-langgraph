@@ -890,6 +890,136 @@ describe('Conversation', () => {
 		});
 	});
 
+	describe('a field write', () => {
+		const writeOptions = {
+			multitaskStrategy: 'enqueue',
+			config: { configurable: { state_only_submit: true } }
+		};
+		const isWrite = (input: unknown) => input != null && 'phase' in (input as object);
+		const writes = (submit: Mock) => submit.mock.calls.filter(([input]) => isWrite(input));
+		const sends = (submit: Mock) => submit.mock.calls.filter(([input]) => !isWrite(input));
+
+		/** Chat runs go as `chat` says; every field write is refused with a 502. */
+		function refuseWrites(chat: (input: unknown) => unknown = () => {}) {
+			const submit = vi.fn((input: unknown) => {
+				if (!isWrite(input)) return chat(input);
+				mockModule.setError(new Error('HTTP 502'));
+			});
+			mockModule.mockStreamCallbacks.submit = submit as (...args: unknown[]) => unknown;
+			return submit;
+		}
+
+		test('fails after a send: Retry writes the field again and sends nothing', async () => {
+			const submit = refuseWrites();
+			const { api } = renderForApi();
+			api.submit('Hello');
+			api.sync.field('phase').set('review');
+			await waitFor(() => expect(api.error?.message).toBe('HTTP 502'));
+
+			api.retry!();
+
+			expect(writes(submit)).toEqual([
+				[{ phase: 'review' }, writeOptions],
+				[{ phase: 'review' }, writeOptions]
+			]);
+			expect(sends(submit)).toHaveLength(1);
+		});
+
+		test('replaces a failed chat run on the card with its own error', async () => {
+			const submit = refuseWrites(() => mockModule.setError(new Error('Generation failed')));
+			const { api } = renderForApi();
+			api.submit('Hello');
+			await waitFor(() => expect(api.error?.message).toBe('Generation failed'));
+
+			api.sync.field('phase').set('review');
+
+			await waitFor(() => expect(api.error?.message).toBe('HTTP 502'));
+			api.retry!();
+			expect(writes(submit)).toHaveLength(2);
+			expect(sends(submit)).toHaveLength(1);
+		});
+
+		test('queued during a run, then refused when it runs: Retry repeats the write', async () => {
+			const submit = refuseWrites(() => mockModule.setIsLoading(true));
+			const { api } = renderForApi();
+			api.submit('Hello');
+
+			// The write is queued behind the run: its submit resolves, nothing has failed yet.
+			api.sync.field('phase').set('review');
+			expect(writes(submit)).toHaveLength(0);
+			mockModule.setIsLoading(false);
+
+			await waitFor(() => expect(api.error?.message).toBe('HTTP 502'));
+			api.retry!();
+			expect(writes(submit)).toHaveLength(2);
+			expect(sends(submit)).toHaveLength(1);
+		});
+
+		test('a failed chat run stays on the card when a queued write succeeds; Retry resends', async () => {
+			let settle!: () => void;
+			const submit = vi.fn((input: unknown) => {
+				if (isWrite(input) || submit.mock.calls.length > 1) return;
+				mockModule.setIsLoading(true);
+				return new Promise<void>((resolve) => (settle = resolve));
+			});
+			mockModule.mockStreamCallbacks.submit = submit as (...args: unknown[]) => unknown;
+			const { api } = renderForApi();
+			api.submit('Hello');
+			api.sync.field('phase').set('review');
+
+			mockModule.setError(new Error('Generation failed'));
+			mockModule.setIsLoading(false);
+			settle();
+			// The write runs, and clears the stream's error as a new run does.
+			await waitFor(() => expect(writes(submit)).toHaveLength(1));
+			expect(mockModule.mockStream.error).toBeNull();
+			expect(api.error?.message).toBe('Generation failed');
+
+			api.retry!();
+
+			const [first, again] = sends(submit);
+			expect(again).toEqual(first);
+		});
+
+		test('a stopped reply survives it', async () => {
+			mockModule.mockStreamCallbacks.submit = vi.fn((input: unknown) => {
+				if (isWrite(input)) return;
+				mockModule.setMessages([
+					{ type: 'human', content: 'Hello', id: 'user-1' },
+					{ type: 'ai', content: 'Partial response', id: 'ai-1' }
+				]);
+				mockModule.setUnfinished('ai-1');
+				mockModule.setIsLoading(true);
+			});
+			mockModule.mockStreamCallbacks.stop = vi.fn(() => mockModule.setIsLoading(false));
+			const { api } = renderForApi();
+			api.submit('Hello');
+			api.stop();
+
+			api.sync.field('phase').set('review');
+
+			await waitFor(() =>
+				expect(mockModule.mockStreamCallbacks.submit).toHaveBeenCalledWith(
+					{ phase: 'review' },
+					writeOptions
+				)
+			);
+			expect(api.messages).toEqual([
+				expect.objectContaining({ type: 'user', id: 'user-1' }),
+				expect.objectContaining({ type: 'ai', id: 'ai-1', stopped: true })
+			]);
+		});
+	});
+
+	test('a failed history load shows its error with no Retry', () => {
+		mockModule.setError(new Error('HTTP 503'));
+
+		const { api } = renderForApi();
+
+		expect(api.error?.message).toBe('HTTP 503');
+		expect(api.retry).toBeUndefined();
+	});
+
 	describe('submit without text', () => {
 		test('a submit that fails before its run starts lands in error', async () => {
 			// The stream rejects when setting up the thread fails, before any run starts.

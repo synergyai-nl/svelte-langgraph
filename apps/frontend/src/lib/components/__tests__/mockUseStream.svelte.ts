@@ -28,6 +28,49 @@ let _metadata = $state<Record<string, MockMessageMetadata>>({});
 // Ids of messages still streaming (see `setUnfinished`). Not state: only `stop` reads it.
 let _unfinished: string[] = [];
 
+/** The options of a submit, as the SDK takes them. */
+type SubmitOptions = { onError?: (error: unknown) => void; multitaskStrategy?: string } & Record<
+	string,
+	unknown
+>;
+// The submit whose run is going: `setError` reports to its `onError`, as the SDK does.
+let _running: SubmitOptions | undefined;
+// Submits made with `multitaskStrategy: 'enqueue'` while a run was going (see `setIsLoading`).
+let _queue: Array<{ input: unknown; options: SubmitOptions }> = [];
+
+/**
+ * Like the SDK's `submit`: during a run, an `enqueue` submit is queued and resolves at once; it
+ * runs once the run ends. Any other submit clears `error` and runs `mockStreamCallbacks.submit`
+ * (without `onError`, and without the options when nothing else is left), and a failure set
+ * with `setError` while it runs goes to its `onError` too.
+ */
+async function submit(input: unknown, options?: SubmitOptions) {
+	if (_isLoading && options?.multitaskStrategy === 'enqueue') {
+		_queue.push({ input, options });
+		return;
+	}
+	const rest = { ...options };
+	delete rest.onError;
+	const passed = options === undefined || Object.keys(rest).length === 0 ? [] : [rest];
+	_error = null;
+	const running = options ?? {};
+	_running = running;
+	try {
+		await mockStreamCallbacks.submit(input, ...passed);
+	} finally {
+		if (_running === running) _running = undefined;
+	}
+}
+
+// As the SDK does once a run ends: the next queued submit runs, without its strategy.
+function drainQueue() {
+	setTimeout(() => {
+		if (_isLoading) return;
+		const head = _queue.shift();
+		if (head) void submit(head.input, { ...head.options, multitaskStrategy: undefined });
+	}, 0);
+}
+
 export const mockStream = {
 	get messages() {
 		return _messages;
@@ -45,7 +88,7 @@ export const mockStream = {
 		return _values;
 	},
 	get submit() {
-		return mockStreamCallbacks.submit;
+		return submit;
 	},
 	// As the SDK's `stop()` does, drops the run's unfinished messages before it stops the run.
 	get stop() {
@@ -101,16 +144,20 @@ export function setUnfinished(...ids: string[]) {
 	_unfinished = ids;
 }
 
+/** Ending a run (`false`) runs the next queued submit, on the next macrotask. */
 export function setIsLoading(val: boolean) {
 	_isLoading = val;
+	if (!val && _queue.length > 0) drainQueue();
 }
 
 export function setIsThreadLoading(val: boolean) {
 	_isThreadLoading = val;
 }
 
+/** Sets `error`; during a submit's run, a failure also goes to that submit's `onError`. */
 export function setError(err: unknown) {
 	_error = err;
+	if (err != null) _running?.onError?.(err);
 }
 
 export function setValues(vals: Record<string, unknown>) {
@@ -125,6 +172,8 @@ export function resetMock() {
 	_values = {};
 	_metadata = {};
 	_unfinished = [];
+	_running = undefined;
+	_queue = [];
 	channelListeners.length = 0;
 	mockStreamCallbacks.submit = () => {};
 	mockStreamCallbacks.stop = () => {};

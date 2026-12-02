@@ -39,11 +39,12 @@
 		 */
 		submit: (text?: string) => void;
 		/**
-		 * Repeat the last action after an error, a sent message with its first id: the server
-		 * replaces a message of the same id, so a message it stored already is not stored twice.
-		 * When a refused send's text was put back in the composer, Retry sends it only while it is
-		 * unchanged (and takes it out); otherwise it clears the error and leaves the draft.
-		 * `undefined` while there is no action to repeat (a failed history load).
+		 * Repeat the action that failed: a send, an edit, a regenerate, a run without text, or a
+		 * field write (`sync.field(name).set(v)`, with the same value). A sent message goes again
+		 * with its first id: the server replaces a message of the same id, so a message it stored
+		 * already is not stored twice. When a refused send's text was put back in the composer,
+		 * Retry sends it only while it is unchanged (and takes it out); otherwise it clears the
+		 * error and leaves the draft. `undefined` while no action failed (a failed history load).
 		 */
 		retry: (() => void) | undefined;
 		/** Stop the in-flight run. */
@@ -158,22 +159,40 @@
 				if (current_input === restoredSend.text) current_input = '';
 				restoredSend = undefined;
 				// A Retry that only cleared the error is offered again: it now resends this message.
-				dismissedError = null;
+				// Not over a failure that came since (a field write).
+				if (dismissed && !failed) failed = dismissed;
+				dismissed = undefined;
 			}
 		}
 	});
 
-	const sync = createStateSync({ stream, client: langGraphClient, assistantId });
+	// A field write goes through `run`, so a failed write shows its own error and Retry repeats it.
+	// It is not a chat action: it leaves the chat's error, stopped replies and AI count alone.
+	const sync = createStateSync({
+		stream: {
+			get values() {
+				return stream.values;
+			},
+			submit: (input, options) => run({ kind: 'write', input, options }, input, options)
+		},
+		client: langGraphClient,
+		assistantId
+	});
 
 	let current_input = $state('');
-	// The last action started, for Retry. An edit and a regenerate keep their message, and their
-	// fork point once read. Whether a send's text is in the composer is `restoredSend`.
+	// An action Retry can repeat. An edit and a regenerate keep their message, and their fork
+	// point once read. Whether a send's text is in the composer is `restoredSend`.
+	type SubmitInput = Parameters<typeof stream.submit>[0];
+	type SubmitOptions = NonNullable<Parameters<typeof stream.submit>[1]>;
+	type Write = Parameters<Parameters<typeof createStateSync>[0]['stream']['submit']>;
 	type Action =
 		| { kind: 'send'; text: string; id: string }
 		| { kind: 'edit'; message: Message; text: string; id: string; forkFrom?: string }
 		| { kind: 'regenerate'; message: Message; forkFrom?: string }
-		| { kind: 'run' };
-	let lastAction = $state.raw<Action>();
+		| { kind: 'run' }
+		| { kind: 'write'; input: Write[0]; options: Write[1] };
+	// Whether a chat action started on this mount (see `generationError`).
+	let actionStarted = $state(false);
 	let aiMessageCountAtSubmit = $state(0);
 
 	function mapMessages(msgs: typeof stream.messages): Message[] {
@@ -226,24 +245,41 @@
 
 	let messages = $derived(withStoppedReplies(mapMessages(stream.messages)));
 
-	// A failure outside a run (no checkpoint to fork from, a failed history read, a submit that
-	// threw before its run started) shows as a failed run does. Cleared when the next action starts.
-	let actionError = $state<Error | null>(null);
+	// The last action that failed, and why: its run failed (the submit's `onError`), its submit
+	// threw before the run started, or its fork-point read failed or found no checkpoint. Each
+	// action names itself, so the error shown and what Retry repeats come from one record. A
+	// queued run reports through its own `onError` when it runs, after its submit resolved.
+	// Cleared when the next chat action starts; a field write replaces it only when it fails.
+	let failed = $state.raw<{ action: Action; error: Error }>();
+	// The failure Retry cleared without sending (the user changed the text put back), kept for a
+	// late echo of that send.
+	let dismissed: typeof failed;
 	const asError = (error: unknown) => (error instanceof Error ? error : new Error(String(error)));
-	async function startRun(submit: () => Promise<void>) {
+
+	// Every submit goes through here. Resolves `false` when the submit threw before its run
+	// started. A stopped run reports no error (the SDK skips `onError` on abort); a run the server
+	// cancelled is not a failure either.
+	async function run(action: Action, input: SubmitInput, options?: SubmitOptions) {
+		const onError = (error: unknown) => {
+			if (!isCancellationError(error)) failed = { action, error: asError(error) };
+		};
 		try {
-			await submit();
+			await stream.submit(input, { ...options, onError });
+			return true;
 		} catch (error) {
-			actionError = asError(error);
+			onError(error);
+			return false;
 		}
 	}
 
-	// A run error Retry cleared without sending: the user changed the text put back.
-	let dismissedError = $state<unknown>(null);
+	// `stream.error` holds the last run's failure whoever started it, and a queued write that
+	// runs later resets it. It shows only until a chat action starts on this mount: then it is a
+	// failed history load, with nothing to repeat.
 	let generationError = $derived(
-		!isCancellationError(stream.error) && stream.error != null && stream.error !== dismissedError
-			? asError(stream.error)
-			: actionError
+		failed?.error ??
+			(!actionStarted && stream.error != null && !isCancellationError(stream.error)
+				? asError(stream.error)
+				: null)
 	);
 
 	let chat_started = $derived(messages.length > 0 || stream.isLoading || generationError != null);
@@ -251,28 +287,30 @@
 		!stream.isLoading || messages.filter((m) => m.type === 'ai').length > aiMessageCountAtSubmit
 	);
 
-	// Every action that starts a run calls this first: it clears the stopped replies and the last
-	// action's error, records the action for Retry, then counts the AI messages, so
-	// `final_answer_started` waits for a new one. The stopped replies go first: counted, they
-	// would make it wait for one reply too many.
-	function beginAction(action: Action) {
+	// Every chat action that starts a run calls this first (a field write does not): it clears the
+	// stopped replies and the last failure, then counts the AI messages, so `final_answer_started`
+	// waits for a new one. The stopped replies go first: counted, they would make it wait for one
+	// reply too many.
+	function beginAction() {
 		stoppedReplies = [];
-		actionError = null;
-		lastAction = action;
+		failed = undefined;
+		dismissed = undefined;
+		actionStarted = true;
 		aiMessageCountAtSubmit = messages.filter((m) => m.type === 'ai').length;
 	}
 
-	// `stream.submit` resolves once the run settles, with a failure in `stream.error`; it rejects
-	// only when it fails before the run starts (setting up the thread), before the message shows.
+	// `stream.submit` resolves once the run settles, with a failure passed to its `onError`; it
+	// rejects only when it fails before the run starts (setting up the thread), before the message
+	// shows.
 	// Resolves the message's id when the client saw no echo of it (see `mapMessages`), which then
 	// left the list, or when the submit rejected; `undefined` otherwise.
-	async function send(text: string, forkFrom: string | undefined, id: string) {
-		try {
-			await stream.submit({ messages: [{ type: 'human', content: text, id }] }, { forkFrom });
-		} catch (error) {
-			actionError = asError(error);
-			return id;
-		}
+	async function send(action: Action, text: string, forkFrom: string | undefined, id: string) {
+		const started = await run(
+			action,
+			{ messages: [{ type: 'human', content: text, id }] },
+			{ forkFrom }
+		);
+		if (!started) return id;
 		return !echoedIds.has(id) && metadataOf(id)?.optimisticStatus === 'failed' ? id : undefined;
 	}
 
@@ -280,9 +318,9 @@
 	// started typing something else meanwhile (Retry still sends it). An edit only hides its
 	// message, which leaves the old branch shown; its text is not put back.
 	async function submitHumanMessage(text: string, id: string = crypto.randomUUID()) {
-		beginAction({ kind: 'send', text, id });
+		beginAction();
 		restoredSend = undefined;
-		const unechoed = await send(text, undefined, id);
+		const unechoed = await send({ kind: 'send', text, id }, text, undefined, id);
 		if (unechoed && current_input === '') {
 			current_input = text;
 			restoredSend = { id: unechoed, text };
@@ -302,15 +340,19 @@
 
 	function submitWithoutMessage() {
 		if (stream.isLoading || stream.isThreadLoading) return;
-		beginAction({ kind: 'run' });
-		void startRun(() => stream.submit({ messages: [] }));
+		beginAction();
+		void run({ kind: 'run' }, { messages: [] });
 	}
 
-	// A send whose text is no longer put back (never was, or its echo came) is resent as is.
+	// Repeats the failed action. A send whose text is no longer put back (never was, or its echo
+	// came) is resent as is. A field write is written again, as a write: no chat action starts.
 	function retry() {
-		const action = lastAction;
+		const action = failed?.action;
 		if (!action || stream.isLoading || stream.isThreadLoading) return;
-		if (action.kind === 'run') submitWithoutMessage();
+		if (action.kind === 'write') {
+			failed = undefined;
+			void run(action, action.input, action.options);
+		} else if (action.kind === 'run') submitWithoutMessage();
 		else if (action.kind === 'regenerate') void handleRegenerate(action.message, action.forkFrom);
 		else if (action.kind === 'edit')
 			void handleEdit(action.message, action.text, action.id, action.forkFrom);
@@ -319,8 +361,8 @@
 			current_input = '';
 			void submitHumanMessage(action.text, action.id);
 		} else {
-			actionError = null;
-			dismissedError = stream.error;
+			dismissed = failed;
+			failed = undefined;
 		}
 	}
 
@@ -338,15 +380,15 @@
 	// events lack the fields it reads, and after a history load it gives every message the
 	// newest checkpoint's parent.
 	// A failed history read, or no fork point (the message is not on the current branch), shows
-	// as an error and starts nothing.
-	async function forkPoint(message: Message): Promise<string | undefined> {
-		actionError = null;
+	// as the action's failure (Retry repeats the action) and starts nothing.
+	async function forkPoint(message: Message, action: Action): Promise<string | undefined> {
+		failed = undefined;
 		try {
 			const forkFrom = await findForkPoint(langGraphClient, threadId, message.id);
 			if (forkFrom) return forkFrom;
-			actionError = new Error(`No checkpoint to fork from for message ${message.id}`);
+			failed = { action, error: new Error(`No checkpoint to fork from for message ${message.id}`) };
 		} catch (error) {
-			actionError = asError(error);
+			failed = { action, error: asError(error) };
 		}
 		return undefined;
 	}
@@ -360,21 +402,20 @@
 		known?: string
 	): Promise<boolean> {
 		if (stream.isLoading) return false;
-		lastAction = { kind: 'edit', message, text: newText, id };
-		const forkFrom = known ?? (await forkPoint(message));
+		const action = { kind: 'edit', message, text: newText, id } as const;
+		const forkFrom = known ?? (await forkPoint(message, action));
 		if (!forkFrom || stream.isLoading) return false;
-		beginAction({ kind: 'edit', message, text: newText, id, forkFrom });
-		void send(newText, forkFrom, id);
+		beginAction();
+		void send({ ...action, forkFrom }, newText, forkFrom, id);
 		return true;
 	}
 
 	async function handleRegenerate(message: Message, known?: string) {
 		if (stream.isLoading) return;
-		lastAction = { kind: 'regenerate', message };
-		const forkFrom = known ?? (await forkPoint(message));
+		const forkFrom = known ?? (await forkPoint(message, { kind: 'regenerate', message }));
 		if (!forkFrom || stream.isLoading) return;
-		beginAction({ kind: 'regenerate', message, forkFrom });
-		void startRun(() => stream.submit(undefined, { forkFrom }));
+		beginAction();
+		void run({ kind: 'regenerate', message, forkFrom }, undefined, { forkFrom });
 	}
 
 	function rateMessage(message: Message, type: FeedbackScore, comment?: string) {
@@ -460,7 +501,7 @@
 		},
 		submit: submitInput,
 		get retry() {
-			return lastAction ? retry : undefined;
+			return failed ? retry : undefined;
 		},
 		stop: stopGeneration,
 		edit: (message, newText) => handleEdit(message, newText),
