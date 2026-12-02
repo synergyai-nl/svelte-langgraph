@@ -248,6 +248,72 @@ test.describe('Retry resends with the same message id', () => {
 		});
 		await expect(chat.textInput).toHaveValue('');
 	});
+
+	test('after a run that failed after a tool call', async ({ page, chat }) => {
+		// The server stores the question, a tool call and its result, and the run fails before the
+		// model answers. A state-only run with that input stands in for it; the page gets a 502.
+		// Retry resends the question with its id, so the tool result stays last.
+		const message = `Tool then failed ${randomUUID()}`;
+		const threadId = new URL(page.url()).pathname.split('/').at(-1);
+		const types = async () => {
+			const res = await makeAuthenticatedRequest(page, `/threads/${threadId}/state`);
+			const messages = (await res.json()).values.messages as Array<{
+				type: string;
+				content: unknown;
+				tool_calls?: unknown[];
+			}>;
+			return messages.map((m) =>
+				m.type === 'human' && String(m.content) === message
+					? 'question'
+					: m.type === 'ai' && m.tool_calls?.length
+						? 'tool call'
+						: m.type
+			);
+		};
+		await page.route(
+			'**/threads/*/commands',
+			async (route) => {
+				const command = route.request().postDataJSON();
+				const [question] = command.params.input.messages;
+				command.params.input.messages = [
+					question,
+					{
+						type: 'ai',
+						content: '',
+						id: randomUUID(),
+						tool_calls: [{ id: 'call_e2e', name: 'get_weather', args: { city: 'London' } }]
+					},
+					{
+						type: 'tool',
+						content: 'Sunny',
+						name: 'get_weather',
+						tool_call_id: 'call_e2e',
+						id: randomUUID()
+					}
+				];
+				command.params.config.configurable.state_only_submit = true;
+				await route.fetch({ postData: JSON.stringify(command) });
+				await expect.poll(types).toEqual(['question', 'tool call', 'tool']);
+				await expect
+					.poll(async () => {
+						const res = await makeAuthenticatedRequest(page, `/threads/${threadId}/runs`);
+						const runs = (await res.json()) as Array<{ status: string }>;
+						return runs.length > 0 && runs.every((run) => run.status === 'success');
+					})
+					.toBe(true);
+				await route.fulfill({ status: 502, body: 'Bad gateway' });
+			},
+			{ times: 1 }
+		);
+		await chat.textInput.fill(message);
+		await chat.textInput.press('Enter');
+		await expect(page.getByTestId('chat-error')).toBeVisible();
+
+		await page.getByTestId('chat-error').getByRole('button', { name: 'Retry' }).click();
+		await chat.expectAiReply(message);
+		await expect(chat.userMessage(message)).toHaveCount(1);
+		await expect.poll(types).toEqual(['question', 'tool call', 'tool', 'ai']);
+	});
 });
 
 test.describe('History load', () => {
