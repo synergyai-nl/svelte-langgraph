@@ -68,6 +68,7 @@
 	import {
 		convertThreadMessage,
 		type AIMessage,
+		toolCallArgs,
 		findForkPoint,
 		isCancellationError,
 		createStateSync,
@@ -161,7 +162,7 @@
 	let aiMessageCountAtSubmit = $state(0);
 
 	function mapMessages(msgs: typeof stream.messages): Message[] {
-		const toolCallArgs = new SvelteMap<string, Record<string, unknown>>();
+		const argsById = new SvelteMap<string, Record<string, unknown>>();
 		const result: Message[] = [];
 
 		for (const msg of msgs) {
@@ -174,17 +175,15 @@
 				continue;
 			const m = msg as unknown as Record<string, unknown>;
 
-			if ((m.type === 'ai' || m.type === 'AIMessageChunk') && Array.isArray(m.tool_calls)) {
-				for (const tc of m.tool_calls as Array<{ id?: string; args?: Record<string, unknown> }>) {
-					if (tc.id) toolCallArgs.set(tc.id, tc.args ?? {});
-				}
+			if (m.type === 'ai' || m.type === 'AIMessageChunk') {
+				for (const [id, args] of toolCallArgs(m)) argsById.set(id, args);
 			}
 
 			try {
 				const normalized = m.type === 'AIMessageChunk' ? { ...m, type: 'ai' } : m;
 				const converted = convertThreadMessage(normalized);
 				if (converted.type === 'tool') {
-					(converted as ToolMessage).payload = toolCallArgs.get(converted.id);
+					(converted as ToolMessage).payload = argsById.get(converted.id);
 				} else if (converted.type === 'ai' && stampedIds.has(converted.id)) {
 					converted.rateable = true;
 				}

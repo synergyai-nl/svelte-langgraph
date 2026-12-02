@@ -57,10 +57,13 @@ const asArray = (value: unknown): unknown[] => (Array.isArray(value) ? value : [
 const nonEmptyString = (value: unknown): value is string => typeof value === 'string' && !!value;
 
 type NamedCall = { id: string; name: string };
+type Call = NamedCall & { args?: Record<string, unknown> };
 /** A tool call (or tool-call block) that has an id and a name. */
 const isNamedCall = (value: unknown): value is NamedCall =>
 	nonEmptyString((value as Partial<NamedCall>)?.id) &&
 	nonEmptyString((value as Partial<NamedCall>)?.name);
+const isObject = (value: unknown): value is Record<string, unknown> =>
+	typeof value === 'object' && value !== null && !Array.isArray(value);
 
 /**
  * The calls an AI message makes, from its content blocks, then `tool_calls`. On the stream the
@@ -70,16 +73,47 @@ const isNamedCall = (value: unknown): value is NamedCall =>
  * answers such a call. Expects messages as the SDK hands them over, not raw dicts with calls only
  * in `additional_kwargs`. A call is listed once it has an id and a name: a tool result names its
  * call by id, so an id-less call cannot be matched to its result.
+ *
+ * A call's `args` is the first object found in this order: `tool_calls`, a `tool_call` block's
+ * `args`, a `tool_use` block's `input`. A chunk's string `args` is partial JSON and is ignored.
  */
-function extractToolCalls(item: Record<string, unknown>): NamedCall[] {
+function extractToolCalls(item: Record<string, unknown>): Call[] {
 	const blocks = asArray(item.content).filter((b) =>
 		TOOL_CALL_BLOCKS.includes((b as { type?: string })?.type ?? '')
-	);
-	const calls = new Map<string, string>();
-	for (const c of [...blocks, ...asArray(item.tool_calls)]) {
-		if (isNamedCall(c) && !calls.has(c.id)) calls.set(c.id, c.name);
+	) as Record<string, unknown>[];
+	// Lower rank wins: where the args of a call are most complete.
+	const sources = [
+		...blocks.map((b) => ({
+			call: b,
+			args: b.type === 'tool_use' ? b.input : b.args,
+			rank: b.type === 'tool_use' ? 2 : 1
+		})),
+		...asArray(item.tool_calls).map((c) => ({
+			call: c,
+			args: (c as { args?: unknown } | null)?.args,
+			rank: 0
+		}))
+	];
+	const calls = new Map<string, Call & { rank: number }>();
+	for (const { call, args, rank } of sources) {
+		if (!isNamedCall(call)) continue;
+		const known = calls.get(call.id) ?? { id: call.id, name: call.name, rank: Infinity };
+		if (isObject(args) && rank < known.rank) Object.assign(known, { args, rank });
+		calls.set(call.id, known);
 	}
-	return [...calls].map(([id, name]) => ({ id, name }));
+	return [...calls.values()];
+}
+
+/**
+ * The complete `args` of each tool call an AI message makes, by call id. It reads the same calls
+ * as `toolCalls`; a call without complete args is absent.
+ */
+export function toolCallArgs(item: Record<string, unknown>): Map<string, Record<string, unknown>> {
+	return new Map(
+		extractToolCalls(item).flatMap((c): [string, Record<string, unknown>][] =>
+			c.args ? [[c.id, c.args]] : []
+		)
+	);
 }
 
 export function convertThreadMessage(item: Record<string, unknown>): Message {
@@ -94,7 +128,7 @@ export function convertThreadMessage(item: Record<string, unknown>): Message {
 		const text = extractTextFromContent(item.content);
 		const thinking = extractThinkingFromContent(item.content, additionalKwargs);
 		const responseMetadata = item.response_metadata as Record<string, unknown> | undefined;
-		const toolCalls = extractToolCalls(item);
+		const toolCalls = extractToolCalls(item).map(({ id, name }) => ({ id, name }));
 		return {
 			type: 'ai',
 			text,

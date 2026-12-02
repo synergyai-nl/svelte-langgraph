@@ -130,6 +130,24 @@ describe('Conversation', () => {
 		});
 	});
 
+	describe('when a tool message follows an AI message with tool calls', () => {
+		test('its payload is the args of the call, also when they sit in a tool_use block', async () => {
+			mockModule.setMessages([
+				{
+					type: 'ai',
+					id: 'ai-1',
+					content: [{ type: 'tool_use', id: 'call-1', name: 'search', input: { q: 'cats' } }],
+					tool_calls: []
+				},
+				{ type: 'tool', id: 'tool-1', tool_call_id: 'call-1', name: 'search', content: 'done' }
+			]);
+			renderConversation();
+
+			await userEvent.setup().click(await screen.findByRole('button', { name: /search/ }));
+			expect(await screen.findByText(/"q": "cats"/)).toBeInTheDocument();
+		});
+	});
+
 	describe('when a message includes thinking/reasoning', () => {
 		test('displays the thinking pill for a reasoning-only message', async () => {
 			mockModule.setMessages([

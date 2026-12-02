@@ -1,5 +1,10 @@
 import { describe, it, expect } from 'vitest';
-import { convertThreadMessage, extractTextFromContent, extractThinkingFromContent } from './utils';
+import {
+	convertThreadMessage,
+	toolCallArgs,
+	extractTextFromContent,
+	extractThinkingFromContent
+} from './utils';
 import { InvalidData } from './errors';
 
 describe('convertThreadMessage', () => {
@@ -73,6 +78,29 @@ describe('convertThreadMessage', () => {
 				const message = { ...streaming, content: [finished, chunk('c2')] };
 				expect(convertThreadMessage(message)).toMatchObject({ toolCalls: both });
 			}
+		});
+
+		it('reads complete args: tool_calls first, then a tool_call block, then tool_use input', () => {
+			const message = {
+				...ai,
+				tool_calls: [call('c2')],
+				content: [
+					{ type: 'tool_use', id: 'c1', name: 'get_weather', input: { city: 'use' } },
+					{ type: 'tool_call', id: 'c3', name: 'get_weather', args: { city: 'block' } },
+					{ type: 'tool_use', id: 'c4', name: 'get_weather', input: 'not an object' },
+					{ type: 'tool_use', id: 'c2', name: 'get_weather', input: { city: 'ignored' } },
+					chunk('c2')
+				]
+			};
+			const ids = ['c1', 'c3', 'c4', 'c2'].map((id) => ({ id, name: 'get_weather' }));
+			expect(convertThreadMessage(message)).toMatchObject({ toolCalls: ids });
+			expect(toolCallArgs(message)).toEqual(
+				new Map([
+					['c1', { city: 'use' }],
+					['c2', { city: 'x' }],
+					['c3', { city: 'block' }]
+				])
+			);
 		});
 	});
 
