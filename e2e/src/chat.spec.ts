@@ -96,38 +96,50 @@ test.describe('Sending', () => {
 		expect(runRequests).toBe(1);
 	});
 
-	test('a send refused before the run starts keeps the text and shows the error card', async ({
+	test('a send refused before the run starts goes back ahead of a draft and shows the error card', async ({
 		page,
 		chat
 	}) => {
+		// The refusal waits until a draft is typed: the input stays enabled during the run.
+		let refuse!: () => void;
+		const drafted = new Promise<void>((resolve) => (refuse = resolve));
 		await page.route(
 			'**/threads/*/commands',
-			(route) =>
-				route.fulfill({
+			async (route) => {
+				await drafted;
+				await route.fulfill({
 					status: 401,
 					contentType: 'application/json',
 					body: JSON.stringify({ detail: 'Unauthorized' })
-				}),
+				});
+			},
 			{ times: 1 }
 		);
 
 		const message = `Refused ${randomUUID()}`;
+		const draft = `Draft ${randomUUID()}`;
+		const sent = page.waitForRequest('**/threads/*/commands');
 		await chat.textInput.fill(message);
 		await chat.textInput.press('Enter');
+		await sent;
+		await chat.textInput.pressSequentially(draft);
+		refuse();
 
 		// The localized default text, never the raw `HTTP 401 {...}`.
 		const errorCard = page.getByTestId('chat-error');
 		await expect(errorCard).toContainText('Something went wrong. Try again.');
 		await expect(errorCard).not.toContainText('401');
-		await expect(chat.textInput).toHaveValue(message);
+		// The refused text goes back as its own paragraph, ahead of the draft.
+		await expect(chat.textInput).toHaveValue(`${message}\n\n${draft}`);
 		await expect(chat.userMessage(message)).toHaveCount(0);
 
 		// The default `Conversation` composition passes a retry handler, so Retry shows. The
-		// route refuses only once, so a retry gets through and the restored text leaves the composer.
+		// route refuses only once, so a retry gets through: the refused text leaves the composer
+		// and the draft stays.
 		await errorCard.getByRole('button', { name: 'Retry' }).click();
 		await chat.expectAiReply(message);
 		await expect(errorCard).toHaveCount(0);
-		await expect(chat.textInput).toHaveValue('');
+		await expect(chat.textInput).toHaveValue(draft);
 		await expect(chat.userMessage(message)).toHaveCount(1);
 		await expect.poll(() => stored(page, message)).toEqual({ humans: 1, replies: 1 });
 	});
