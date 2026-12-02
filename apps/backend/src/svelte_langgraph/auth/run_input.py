@@ -21,12 +21,18 @@ ALLOWED_CONFIGURABLE_KEYS: dict[str, type] = {
     "state_only_submit": bool,
     # `@langchain/svelte` 1.x sends the thread id on every `run.start`. Aegra
     # overwrites it with the route's thread; `validate_run_input` also refuses
-    # any other thread, and the key outside a run.
+    # any other thread. Valid only for a run (see RUN_ONLY_CONFIGURABLE_KEYS).
     "thread_id": str,
     # The checkpoint an edit or regenerate forks from (`submit(…, { forkFrom })`).
     # Aegra reads it as the run's `checkpoint`, whose keys are checked below.
+    # Valid only for a run (see RUN_ONLY_CONFIGURABLE_KEYS).
     "checkpoint_id": str,
 }
+
+# Keys of ALLOWED_CONFIGURABLE_KEYS that mean something only for a run. An
+# assistant or cron would store them and apply them to every run it starts,
+# so outside a run they are rejected.
+RUN_ONLY_CONFIGURABLE_KEYS = frozenset({"thread_id", "checkpoint_id"})
 
 # Keys of a run's `checkpoint`. The client sends no `checkpoint` field: for
 # `run.start` Aegra builds `{"checkpoint_id": ...}` from
@@ -75,7 +81,7 @@ def _as_mapping(path: str, value: object) -> Mapping[str, Any]:
     return value
 
 
-def _validate_config(path: str, raw_config: object) -> None:
+def _validate_config(path: str, raw_config: object, *, run: bool) -> None:
     config = _as_mapping(path, raw_config)
     for key, item in config.items():
         # Top-level keys (tags, metadata, recursion_limit, ...) are not part
@@ -89,6 +95,8 @@ def _validate_config(path: str, raw_config: object) -> None:
         expected = ALLOWED_CONFIGURABLE_KEYS.get(key)
         if expected is None:
             raise _reject(f"{_key(configurable_path, key)} is not an allowed key.")
+        if not run and key in RUN_ONLY_CONFIGURABLE_KEYS:
+            raise _reject(f"{_key(configurable_path, key)} is only valid for a run.")
         if not isinstance(item, expected):
             raise _reject(
                 f"{_key(configurable_path, key)} must be of type {expected.__name__}."
@@ -111,16 +119,18 @@ def _validate_checkpoint(raw_checkpoint: object) -> None:
             raise _reject(f"{_key('checkpoint', key)} is not an allowed key.")
 
 
-def validate_run_input(value: Mapping[str, Any]) -> None:
+def validate_run_input(value: Mapping[str, Any], *, run: bool) -> None:
     """Reject client run input the server does not trust, with a 422.
 
     Checks `config` (only allowlisted `configurable` keys, every other key
     empty, `configurable.thread_id` only the route's thread), `context` and
     `webhook` (must be empty), the keys of `checkpoint` (only
-    `checkpoint_id`), and `command` (only `resume`). The detail names the
-    offending key, never its value.
+    `checkpoint_id`), and `command` (only `resume`). `run` is True for
+    `threads.create_run`; outside a run, `configurable.thread_id` and
+    `configurable.checkpoint_id` are rejected. The detail names the offending
+    key, never its value.
     """
-    _validate_config("config", value.get("config"))
+    _validate_config("config", value.get("config"), run=run)
     _validate_thread_id(value)
 
     if not _is_empty(value.get("context")):

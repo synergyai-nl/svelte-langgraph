@@ -44,10 +44,10 @@ def run_create(**fields) -> RunCreate:
     return RunCreate.model_validate(fields)
 
 
-def rejected(value: dict) -> str:
+def rejected(value: dict, *, run: bool = True) -> str:
     """Validate `value`, expect a 422, and return its detail."""
     with pytest.raises(Auth.exceptions.HTTPException) as caught:
-        run_input.validate_run_input(value)
+        run_input.validate_run_input(value, run=run)
     assert caught.value.status_code == 422
     assert CLIENT_VALUE not in str(caught.value.detail)
     return str(caught.value.detail)
@@ -82,7 +82,7 @@ def configurable(**keys) -> dict:
     ],
 )
 def test_accepts_trusted_input(value):
-    run_input.validate_run_input(value)
+    run_input.validate_run_input(value, run=True)
 
 
 @pytest.mark.parametrize(
@@ -121,7 +121,9 @@ def test_accepts_trusted_input(value):
     ],
 )
 def test_accepts_what_aegra_dumps_for_frontend_runs(request_model):
-    run_input.validate_run_input({**request_model.model_dump(), "thread_id": "t"})
+    run_input.validate_run_input(
+        {**request_model.model_dump(), "thread_id": "t"}, run=True
+    )
 
 
 @pytest.mark.parametrize(
@@ -169,6 +171,37 @@ def test_rejects_thread_and_checkpoint_ids_that_are_not_strings(key, value):
     assert f"config.configurable.{key} must be of type str" in detail
 
 
+@pytest.mark.parametrize("key", ["thread_id", "checkpoint_id"])
+@pytest.mark.parametrize(
+    ("resource", "action"),
+    [
+        ("assistants", "create"),
+        ("assistants", "update"),
+        ("crons", "create"),
+        ("crons", "update"),
+    ],
+)
+async def test_handler_rejects_run_only_keys_outside_a_run(resource, action, key):
+    value = {**configurable(**{key: "t"}), "thread_id": "t"}
+    with pytest.raises(Auth.exceptions.HTTPException) as caught:
+        await handlers.add_owner(ctx(resource, action), value)
+    assert caught.value.status_code == 422
+    assert caught.value.detail == f"config.configurable.{key} is only valid for a run."
+
+
+@pytest.mark.parametrize("key", ["thread_id", "checkpoint_id"])
+def test_rejects_run_only_keys_when_not_a_run(key):
+    detail = rejected(configurable(**{key: "t"}), run=False)
+    assert detail == f"config.configurable.{key} is only valid for a run."
+
+
+@pytest.mark.parametrize("key", ["thread_id", "checkpoint_id"])
+async def test_handler_accepts_run_only_keys_in_a_run(key):
+    value = {**configurable(**{key: "t"}), "thread_id": "t"}
+    result = await handlers.add_owner(ctx("threads", "create_run"), value)
+    assert result["owner"] == USER_ID
+
+
 @pytest.mark.parametrize(
     ("key", "value"),
     [
@@ -208,7 +241,7 @@ def test_rejects_checkpoint_keys_beyond_the_id(key):
 @pytest.mark.parametrize("webhook", [None, ""])
 def test_accepts_no_webhook(webhook):
     """Aegra treats an empty webhook as none and never calls it."""
-    run_input.validate_run_input({"webhook": webhook})
+    run_input.validate_run_input({"webhook": webhook}, run=True)
 
 
 @pytest.mark.parametrize(
@@ -245,7 +278,7 @@ def test_rejects_a_webhook(webhook):
 )
 def test_rejects_the_webhook_of_a_cron(value):
     """Aegra hands the cron events the webhook under the same key."""
-    assert rejected(value) == "webhook is not accepted."
+    assert rejected(value, run=False) == "webhook is not accepted."
 
 
 @pytest.mark.parametrize(
@@ -258,7 +291,7 @@ def test_rejects_the_webhook_of_a_cron(value):
     ],
 )
 def test_accepts_a_resume_command(command):
-    run_input.validate_run_input({"command": command})
+    run_input.validate_run_input({"command": command}, run=True)
 
 
 @pytest.mark.parametrize(
