@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { test, expect } from './fixtures/test';
 import { authenticateUser } from './fixtures/auth';
-import { gotoFreshThread } from './fixtures/backend';
+import { gotoFreshThread, makeAuthenticatedRequest } from './fixtures/backend';
 
 /**
  * Phase state-sync E2E tests.
@@ -135,5 +135,59 @@ test.describe('Phase state-sync', () => {
 		await page.reload();
 		await expect(chat.phaseWrapper).toBeVisible({ timeout: 15000 });
 		await expect(chat.phaseSelect).toHaveValue('review');
+	});
+
+	test('Retry after a refused phase write writes the phase again, and sends nothing', async ({
+		page,
+		chat
+	}) => {
+		const threadId = new URL(page.url()).pathname.split('/').at(-1);
+		await expect(chat.phaseWrapper).toBeVisible({ timeout: 15000 });
+		await expect(chat.textInput).toBeEnabled({ timeout: 15000 });
+
+		// A chat send first, answered: before the fix, Retry repeated it instead of the write.
+		const message = `Before the write ${randomUUID()}`;
+		await chat.textInput.fill(message);
+		await chat.textInput.press('Enter');
+		await chat.expectAiReply(message);
+
+		// The write's run.start is refused with a 502; later run.starts are recorded.
+		const runInputs: unknown[] = [];
+		let refused = false;
+		await page.route('**/threads/*/commands', (route) => {
+			const command = route.request().postDataJSON();
+			if (command?.method !== 'run.start') return route.continue();
+			if (!refused) {
+				refused = true;
+				return route.fulfill({ status: 502, body: 'Bad gateway' });
+			}
+			runInputs.push(command.params.input);
+			return route.continue();
+		});
+
+		const currentValue = await chat.phaseSelect.inputValue();
+		const targetValue = currentValue === 'draft' ? 'research' : 'draft';
+		await chat.phaseSelect.selectOption(targetValue);
+
+		const errorCard = page.getByTestId('chat-error');
+		await expect(errorCard).toBeVisible();
+		await errorCard.getByRole('button', { name: 'Retry' }).click();
+
+		await expect(errorCard).toHaveCount(0);
+		await expect(chat.phaseSelect).toHaveValue(targetValue);
+		await expect.poll(() => runInputs).toEqual([{ phase: targetValue }]);
+		await expect(chat.textInput).toBeEnabled({ timeout: 15000 });
+
+		// Stored: the new phase, and still the one message with its one reply (no model run).
+		const state = async () => {
+			const res = await makeAuthenticatedRequest(page, `/threads/${threadId}/state`);
+			const values = (await res.json()).values as {
+				phase?: string;
+				messages: Array<{ type: string }>;
+			};
+			const count = (type: string) => values.messages.filter((m) => m.type === type).length;
+			return { phase: values.phase, humans: count('human'), replies: count('ai') };
+		};
+		await expect.poll(state).toEqual({ phase: targetValue, humans: 1, replies: 1 });
 	});
 });

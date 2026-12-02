@@ -15,6 +15,21 @@ Each entry has this format:
 - **What to do**: numbered steps.
 - **How to check**: one command or request.
 
+## 2026-11-26 — Retry repeats the action that failed, a send with the same message id ([#475](https://github.com/synergyai-nl/svelte-langgraph/pull/475))
+
+**What changed.** `ConversationApi.retry` repeats the action that failed instead of resending the last text: a send or an edit goes again with its first message id (an edit from the same fork point), a regenerate, a run without text (`api.submit()`) and a field write (`sync.field(name).set(v)`) go again as such. Each submit passes its own `onError`, which the SDK calls when that run fails, also for a run queued behind another one (`multitaskStrategy: 'enqueue'`); the error card shows that action's error, and Retry repeats that action. A failed field write shows its own error, and Retry writes the field again without a chat run. A field write that succeeds leaves the card of a failed chat run, and its Retry, as they were. The server replaces a message of the same id, so a message it stored already (a run that failed after it, a lost response) is held once. A refused send whose text was put back in the composer is resent, and taken out of the composer, only while that text is unchanged; if the user changed it, Retry only clears the error, unless the server's echo of the message arrived since: then the message shows and Retry resends it with its id, leaving the draft. Send on that unchanged text reuses the id as well. `api.retry` is `undefined` while there is nothing to repeat (a failed history load), so `MessagesList` shows no Retry button then. Two limits: merging by id deduplicates messages, not runs, so if a response was lost while the original run is still running on the server, Retry starts a second run next to it, and how the server handles two runs on one thread is up to the server. And when the stored message already has an answer after it (the error surfaced late), the resend replaces the human message in place and the run finds nothing to answer; the demo graph then ends it without a model call. Retry does not promise a fresh answer; Regenerate is the action for that. A run cut off after a tool result leaves the thread ending in a `ToolMessage`; the resend replaces the human message in place, so that `ToolMessage` stays last, and the graph must go on from it to answer. The template's `phase_gate` does. The item ships the new `Conversation.svelte`.
+
+**Who is affected.** Apps that installed the chat item; apps that call `api.retry()`; apps whose server or graph does not keep client message ids.
+
+**What to do.**
+
+1. Update `chat-core` (see "Updating" in `apps/frontend/README.md`).
+2. Your server must keep the id of an input message and merge messages by id, as LangGraph's `add_messages` reducer does; otherwise Retry after a stored send stores the message twice.
+3. If your graph has a gate like the template's `phase_gate` that ends a run unless the last message is a `HumanMessage`, let it go on when the last message is a `ToolMessage` too; otherwise Retry after a run that failed after a tool result ends without an answer.
+4. If you call `api.retry()` yourself, check it is defined first, or pass `api.retry` as `onRetryError` as before.
+
+**How to check.** Run `moon run e2e:test -- src/chat.spec.ts -g "same message id"` and `moon run e2e:test -- src/phase.spec.ts -g "refused phase write"`. In your app, make a run fail after the server stored the message, press Retry, and read `GET /threads/{id}/state`: the message is there once, with the reply after it.
+
 ## 2026-11-26 — An AI message lists its tool calls ([#463](https://github.com/synergyai-nl/svelte-langgraph/pull/463))
 
 **What changed.** `AIMessage` has an optional `toolCalls: { id, name }[]`, listing the tools the message calls (a call shows once it has an id and a name), also while it streams. A call's result is the `ToolMessage` with the same `id`. The `chat-core` item ships the new `svelte-langgraph-client/types.ts` and `svelte-langgraph-client/utils.ts`.
