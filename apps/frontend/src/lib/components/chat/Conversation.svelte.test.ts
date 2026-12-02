@@ -342,7 +342,13 @@ describe('Conversation', () => {
 
 		test('a draft typed during the run is kept after stopping', async () => {
 			const user = userEvent.setup();
-			mockModule.mockStreamCallbacks.submit = vi.fn(() => mockModule.setIsLoading(true));
+			// The echo arrived (`sent`): the message is the server's, so nothing is put back.
+			mockModule.mockStreamCallbacks.submit = vi.fn((input) => {
+				const { id } = (input as SubmitInput).messages[0];
+				mockModule.setMessages([{ type: 'human', content: 'Hello', id }]);
+				mockModule.setMetadata(id, { optimisticStatus: 'sent' });
+				mockModule.setIsLoading(true);
+			});
 			mockModule.mockStreamCallbacks.stop = vi.fn(() => mockModule.setIsLoading(false));
 
 			renderConversation();
@@ -355,6 +361,7 @@ describe('Conversation', () => {
 
 			await screen.findByRole('button', { name: 'Send message' });
 			expect(mockModule.mockStreamCallbacks.submit).toHaveBeenCalledOnce();
+			expect(document.querySelector('[data-message-type="user"]')).toHaveTextContent('Hello');
 			expect(textbox).toHaveValue('Next');
 			expect(textbox).toHaveFocus();
 		});
@@ -652,6 +659,37 @@ describe('Conversation', () => {
 			expect(screen.queryByTestId('chat-error')).not.toBeInTheDocument();
 		});
 
+		test('stopping a send before its echo puts the text back ahead of a draft, with no card', async () => {
+			const user = userEvent.setup();
+			// Stop ends the run before the echo: the stream marks the message `failed`, and reports
+			// no error (the SDK skips `onError` on abort).
+			let settle!: () => void;
+			let sentId = '';
+			mockModule.mockStreamCallbacks.submit = vi.fn((input) => {
+				sentId = (input as SubmitInput).messages[0].id;
+				mockModule.setMessages([{ type: 'human', content: 'Hello', id: sentId }]);
+				mockModule.setMetadata(sentId, { optimisticStatus: 'pending' });
+				mockModule.setIsLoading(true);
+				return new Promise<void>((resolve) => (settle = resolve));
+			});
+			mockModule.mockStreamCallbacks.stop = vi.fn(() => {
+				mockModule.setMetadata(sentId, { optimisticStatus: 'failed' });
+				mockModule.setIsLoading(false);
+				settle();
+			});
+			renderConversation();
+
+			const textbox = screen.getByPlaceholderText('Ask your agent…');
+			await user.type(textbox, 'Hello{Enter}');
+			const stop = await screen.findByRole('button', { name: 'Stop generating' });
+			await user.type(textbox, 'Next');
+			await user.click(stop);
+
+			await waitFor(() => expect(textbox).toHaveValue('Hello\n\nNext'));
+			expect(document.querySelector('[data-message-type="user"]')).toBeNull();
+			expect(screen.queryByTestId('chat-error')).not.toBeInTheDocument();
+		});
+
 		test('a submit that fails before its run starts shows the error and keeps the text', async () => {
 			const user = userEvent.setup();
 			// The stream rejects when setting up the thread fails, before the message shows.
@@ -822,17 +860,72 @@ describe('Conversation', () => {
 			expect(api.input).toBe('Hello there');
 		});
 
-		test('a text never put back (another draft was there) is sent again; the draft stays', async () => {
-			const submit = refuseAll();
+		/** From now on every submit is answered: a sent message is marked `sent` (echoed). */
+		function acceptAll() {
+			const submit = vi.fn(async (input?: SubmitInput) => {
+				const id = input?.messages[0]?.id;
+				if (id) mockModule.setMetadata(id, { optimisticStatus: 'sent' });
+			});
+			mockModule.mockStreamCallbacks.submit = submit as (...args: unknown[]) => unknown;
+			return submit;
+		}
+
+		test('a text put back ahead of a draft: Retry takes it out and resends it; the draft stays', async () => {
+			const refused = refuseAll();
 			const { api } = renderForApi();
 			api.submit('Hello');
 			api.setInput('Another draft');
-			await waitFor(() => expect(api.error).not.toBeNull());
+			await waitFor(() => expect(api.input).toBe('Hello\n\nAnother draft'));
+			const accepted = acceptAll();
 
 			api.retry!();
 
-			expect(submit.mock.calls[1]).toEqual(submit.mock.calls[0]);
+			expect(accepted.mock.calls[0]).toEqual(refused.mock.calls[0]);
+			await waitFor(() => expect(api.error).toBeNull());
 			expect(api.input).toBe('Another draft');
+		});
+
+		test('a whitespace-only draft is replaced by the text; Retry resends it with its id', async () => {
+			const refused = refuseAll();
+			const { api } = renderForApi();
+			api.submit('Hello');
+			api.setInput(' \n');
+			await waitFor(() => expect(api.input).toBe('Hello'));
+			const accepted = acceptAll();
+
+			api.retry!();
+
+			expect(accepted.mock.calls[0]).toEqual(refused.mock.calls[0]);
+			expect(api.input).toBe('');
+		});
+
+		test('Send on the text put back ahead of a draft sends both as one new message', async () => {
+			const submit = refuseAll();
+			const { api } = renderForApi();
+			api.submit('Hello');
+			api.setInput('Next');
+			await waitFor(() => expect(api.input).toBe('Hello\n\nNext'));
+
+			api.submit(api.input);
+
+			expect(submit).toHaveBeenCalledTimes(2);
+			const [first, second] = submit.mock.calls.map(([input]) => input!.messages[0]);
+			expect(second).toMatchObject({ content: 'Hello\n\nNext' });
+			expect(second.id).not.toBe(first.id);
+		});
+
+		test('an echo after the text went back ahead of a draft takes the text out; the draft stays', async () => {
+			const submit = refuseAll();
+			const { api } = renderForApi();
+			api.submit('Hello');
+			api.setInput('Next');
+			await waitFor(() => expect(api.input).toBe('Hello\n\nNext'));
+
+			mockModule.emitValues({
+				messages: [{ type: 'human', content: 'Hello', id: sentIds(submit)[0] }]
+			});
+
+			await waitFor(() => expect(api.input).toBe('Next'));
 		});
 
 		const throwOnSubmit = () => {
