@@ -473,14 +473,19 @@ the server echo the sent message (a send refused with a 401, say), the message l
 message looks the same. An edit or regenerate that finds no checkpoint to fork from shows the same
 error card.
 
-`api.retry()` repeats the last action: a send or an edit with its first message id, which the
-server replaces rather than stores twice, and a regenerate or a run without text as such. Text put
-back in the composer is resent only while unchanged; otherwise Retry just clears the error (unless
-the server's echo arrived since: then it resends the message with its id and leaves the draft).
+`api.retry()` repeats the action that failed: a send or an edit with its first message id, which
+the server replaces rather than stores twice, and a regenerate, a run without text or a field write
+(`sync.field(name).set(v)`) as such. Each submit passes its own `onError`, so a failed field write
+shows its own error, and its Retry writes the field again; a field write that succeeds leaves a
+failed chat run's card and Retry as they were. Text put back in the composer is resent only while
+unchanged; otherwise Retry just clears the error (unless the server's echo arrived since: then it
+resends the message with its id and leaves the draft).
 Merging by id deduplicates messages, not runs: a response lost while the original run still runs
 on the server gets a second run next to it. And a message that already has an answer gets no new
 one (the demo graph ends that run without a model call); Regenerate is for a fresh answer.
-`api.retry` is `undefined`, and the card shows no Retry, when there is nothing to repeat.
+`api.retry` is `undefined`, and the card shows no Retry, when no action failed (a failed history
+load). A run cut off after a tool result leaves a `ToolMessage` last; Retry's resend keeps it last,
+so the graph must answer from it (the template's `phase_gate` does).
 
 Stop cancels the run and keeps the partial reply on screen, marked Stopped, with Copy but no
 Regenerate and no rating buttons. The partial reply is client-only: it goes away on the next action
