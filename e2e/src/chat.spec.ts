@@ -522,7 +522,11 @@ test.describe('Cancellation', () => {
 		await gotoFreshThread(page);
 	});
 
-	test('user can cancel a running generation', async ({ page, chat }) => {
+	/**
+	 * Sends a long echo, waits for its head, and clicks Stop. Returns the sent text and the
+	 * partial reply.
+	 */
+	async function stopMidReply(chat: ChatPage) {
 		// Long unique input — ai-mock echoes it back character-by-character with a
 		// 10ms delay per chunk, giving a ~5s streaming window to click stop.
 		const testInput = randomUUID().replace(/-/g, '').repeat(16); // ~512 hex chars
@@ -533,24 +537,71 @@ test.describe('Cancellation', () => {
 
 		// Wait for the stop button to appear — confirms streaming is active.
 		// The stop button only renders when isStreaming=true; the send button renders otherwise.
-		const stopButton = chat.stopButton;
-		await expect(stopButton).toBeVisible();
+		await expect(chat.stopButton).toBeVisible();
 
 		// Also confirm partial AI content has started arriving (the generous timeout only
 		// tolerates first-token latency, as in the streaming test)
 		const partialReply = chat.aiMessage(partialEcho);
 		await expect(partialReply).toBeVisible({ timeout: 30_000 });
 
-		await stopButton.click();
+		await chat.stopButton.click();
+		// is_streaming=false → input re-enabled
+		await expect(chat.textInput).toBeEnabled();
+		return { testInput, partialReply };
+	}
 
-		// The partial reply goes: the cancelled run never stored it, and the stream drops what
-		// a run streamed but did not finish. The question stays.
-		await expect(partialReply).toHaveCount(0);
+	test('user can cancel a running generation', async ({ page, chat }) => {
+		const { testInput, partialReply } = await stopMidReply(chat);
+
+		// The partial reply stays, labelled Stopped. The server never stored it, so it offers
+		// no rating and no Regenerate. The question stays.
+		await expect(partialReply).toBeVisible();
+		await expect(partialReply.getByTestId('message-stopped')).toHaveText('Stopped');
+		await partialReply.hover();
+		await expect(partialReply.locator('button[name="copy"]')).toBeVisible();
+		await expect(chat.feedbackButtons(partialReply).up).toHaveCount(0);
+		await expect(chat.feedbackButtons(partialReply).down).toHaveCount(0);
+		await expect(partialReply.getByTitle(/regenerate/i)).toHaveCount(0);
 		await expect(chat.userMessage(testInput)).toBeVisible();
 
-		// is_streaming=false → input re-enabled, no error shown
-		await expect(chat.textInput).toBeEnabled();
+		// No error shown
 		await expect(page.getByRole('alert')).not.toBeVisible();
+	});
+
+	test('a stopped reply is gone after a reload', async ({ page, chat }) => {
+		const threadId = new URL(page.url()).pathname.split('/').at(-1)!;
+		const { testInput, partialReply } = await stopMidReply(chat);
+		await expect(partialReply).toBeVisible();
+
+		// Once the run has ended on the server, so the reload doesn't join it again.
+		await expect
+			.poll(async () => {
+				const res = await makeAuthenticatedRequest(page, `/threads/${threadId}/runs`);
+				const runs = (await res.json()) as Array<{ status: string }>;
+				return runs.some((run) => run.status === 'pending' || run.status === 'running');
+			})
+			.toBe(false);
+
+		await page.reload();
+
+		// The cancelled run never stored the partial reply, and the page's copy went with it.
+		await expect(chat.userMessage(testInput)).toBeVisible();
+		await expect(chat.textInput).toBeEnabled();
+		await expect(partialReply).toHaveCount(0);
+		await expect(chat.root.getByTestId('message-stopped')).toHaveCount(0);
+	});
+
+	test('a stopped reply is gone after the next send', async ({ chat }) => {
+		const { partialReply } = await stopMidReply(chat);
+		await expect(partialReply).toBeVisible();
+
+		const next = `After the stop ${randomUUID()}`;
+		await chat.textInput.fill(next);
+		await chat.textInput.press('Enter');
+
+		await expect(partialReply).toHaveCount(0);
+		await chat.expectAiReply(next);
+		await expect(chat.root.getByTestId('message-stopped')).toHaveCount(0);
 	});
 
 	test('cancelling a generation stops the run server-side (not just the stream)', async ({
