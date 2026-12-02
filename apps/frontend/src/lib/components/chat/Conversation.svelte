@@ -203,7 +203,6 @@
 	let actionError = $state<Error | null>(null);
 	const asError = (error: unknown) => (error instanceof Error ? error : new Error(String(error)));
 	async function startRun(submit: () => Promise<void>) {
-		actionError = null;
 		try {
 			await submit();
 		} catch (error) {
@@ -220,12 +219,18 @@
 		!stream.isLoading || messages.filter((m) => m.type === 'ai').length > aiMessageCountAtSubmit
 	);
 
+	// Every action that starts a run calls this first: it clears the last action's error and
+	// counts the AI messages, so `final_answer_started` waits for a new one.
+	function beginAction() {
+		actionError = null;
+		aiMessageCountAtSubmit = messages.filter((m) => m.type === 'ai').length;
+	}
+
 	// `stream.submit` resolves once the run settles, with a failure in `stream.error`; it rejects
 	// only when it fails before the run starts (setting up the thread), before the message shows.
 	// Resolves the message's id when the client saw no echo of it (see `mapMessages`), which then
 	// left the list, or when the submit rejected; `undefined` otherwise.
 	async function send(text: string, forkFrom?: string) {
-		actionError = null;
 		const id = crypto.randomUUID();
 		try {
 			await stream.submit({ messages: [{ type: 'human', content: text, id }] }, { forkFrom });
@@ -240,7 +245,7 @@
 	// started typing something else meanwhile (Retry still sends it). An edit only hides its
 	// message, which leaves the old branch shown; its text is not put back.
 	async function submitHumanMessage(text: string) {
-		aiMessageCountAtSubmit = messages.filter((m) => m.type === 'ai').length;
+		beginAction();
 		restoredSend = undefined;
 		const unechoed = await send(text);
 		if (unechoed && current_input === '') {
@@ -262,7 +267,7 @@
 
 	function submitWithoutMessage() {
 		if (stream.isLoading || stream.isThreadLoading) return;
-		aiMessageCountAtSubmit = messages.filter((m) => m.type === 'ai').length;
+		beginAction();
 		void startRun(() => stream.submit({ messages: [] }));
 	}
 
@@ -299,9 +304,8 @@
 		if (stream.isLoading) return false;
 		const forkFrom = await forkPoint(message);
 		if (!forkFrom || stream.isLoading) return false;
-		// Snapshot AI count so final_answer_started tracks the new response correctly
 		last_user_message = newText; // keep retry in sync with the edited prompt
-		aiMessageCountAtSubmit = messages.filter((m) => m.type === 'ai').length;
+		beginAction();
 		void send(newText, forkFrom);
 		return true;
 	}
@@ -312,7 +316,7 @@
 		if (!forkFrom || stream.isLoading) return;
 		// last_user_message is intentionally not updated here — retryGenerationAfterError only
 		// applies to user-initiated sends, not regenerations
-		aiMessageCountAtSubmit = messages.filter((m) => m.type === 'ai').length;
+		beginAction();
 		void startRun(() => stream.submit(undefined, { forkFrom }));
 	}
 
