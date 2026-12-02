@@ -471,8 +471,9 @@ itself, for example no Retry while the user lacks access. When a run ends before
 the server echo the sent message (a send refused with a 401, say), the message leaves the list and
 `Conversation` puts the text back in the composer; a response lost after the server stored the
 message looks the same. An edit or regenerate that finds no checkpoint to fork from shows the same
-error card. Stop cancels the run and drops the unfinished, uncheckpointed part of the reply;
-finished messages stay.
+error card. Stop cancels the run and keeps the partial reply on screen, marked Stopped, with Copy but no
+Regenerate and no rating buttons. The partial reply is client-only: it goes away on the next action
+or after a reload. A reply that had finished stays as it was.
 
 ### Composing your own conversation
 
