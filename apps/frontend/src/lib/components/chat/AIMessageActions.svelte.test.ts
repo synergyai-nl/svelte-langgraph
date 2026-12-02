@@ -44,6 +44,25 @@ describe('AIMessageActions', () => {
 		});
 	});
 
+	describe('when the reply was stopped', () => {
+		beforeEach(() => {
+			renderComponent({ isHovered: true, message: anAIMessage({ stopped: true }) });
+		});
+
+		test('keeps the copy button', () => {
+			expect(copyButton()).toBeInTheDocument();
+		});
+
+		test('offers no Regenerate', () => {
+			expect(screen.queryByTitle(/regenerate/i)).not.toBeInTheDocument();
+		});
+
+		test('renders no FeedbackButtons', () => {
+			expect(screen.queryByTitle(/good response/i)).not.toBeInTheDocument();
+			expect(screen.queryByTitle(/bad response/i)).not.toBeInTheDocument();
+		});
+	});
+
 	describe('when isHovered is false', () => {
 		beforeEach(() => {
 			renderComponent({ isHovered: false });

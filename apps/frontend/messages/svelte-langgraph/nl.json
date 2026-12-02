@@ -5,6 +5,7 @@
 	"slg_chat_input_stop": "Genereren stoppen",
 	"slg_chat_history_loading": "Gesprek laden…",
 	"slg_chat_waiting": "Wachten op een antwoord…",
+	"slg_chat_reply_stopped": "Gestopt",
 	"slg_tools_using": "Ik gebruik tools...",
 	"slg_tool_label": "Tool:",
 	"slg_tool_parameters": "Parameters:",

@@ -5,6 +5,7 @@
 	"slg_chat_input_stop": "Stop generating",
 	"slg_chat_history_loading": "Loading conversation…",
 	"slg_chat_waiting": "Waiting for a response…",
+	"slg_chat_reply_stopped": "Stopped",
 	"slg_tools_using": "I'm using tools...",
 	"slg_tool_label": "Tool:",
 	"slg_tool_parameters": "Parameters:",

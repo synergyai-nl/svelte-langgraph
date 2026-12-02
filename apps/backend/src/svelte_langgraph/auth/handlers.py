@@ -116,7 +116,7 @@ async def add_owner(
     """
     event = (ctx.resource, ctx.action)
     if event in RUN_INPUT_EVENTS:
-        validate_run_input(value)
+        validate_run_input(value, run=event == ("threads", "create_run"))
 
     # Create filter to restrict access to just this user's resources
     filters = {"owner": ctx.user.identity}

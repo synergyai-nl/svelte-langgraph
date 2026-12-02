@@ -8,10 +8,11 @@
 	import UserMessageActions from './UserMessageActions.svelte';
 	import UserMessageEdit from './UserMessageEdit.svelte';
 	import ThinkingBlock from './ThinkingBlock.svelte';
+	import * as m from '#lib/paraglide/messages.js';
 
 	interface Props {
 		message: Message;
-		onEdit?: (message: Message, newText: string) => boolean;
+		onEdit?: (message: Message, newText: string) => Promise<boolean>;
 		onRegenerate?: (message: Message) => void;
 		onFeedback?: (message: Message, type: FeedbackScore, comment?: string) => Promise<void>;
 		/** Whether this message's thinking block should show its "still streaming" animation. */
@@ -47,10 +48,10 @@
 		isEditing = false;
 	}
 
-	function confirmEdit() {
+	async function confirmEdit() {
 		if (editText.trim() && editText !== message.text) {
 			// Only close the editor if the edit was accepted (rejected when a run is streaming)
-			if (onEdit?.(message, editText)) {
+			if (await onEdit?.(message, editText)) {
 				isEditing = false;
 			}
 		} else {
@@ -100,6 +101,14 @@
 									</Markdown>
 								</Card.Content>
 							</Card.Root>
+						{/if}
+						{#if message.stopped}
+							<!-- Above the actions row, which is placed absolutely under what comes before it. -->
+							<p data-testid="message-stopped" class="text-muted-foreground mt-1 text-xs">
+								{m.slg_chat_reply_stopped()}
+							</p>
+						{/if}
+						{#if message.text}
 							<AIMessageActions
 								{message}
 								{isHovered}

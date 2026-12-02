@@ -44,10 +44,10 @@ def run_create(**fields) -> RunCreate:
     return RunCreate.model_validate(fields)
 
 
-def rejected(value: dict) -> str:
+def rejected(value: dict, *, run: bool = True) -> str:
     """Validate `value`, expect a 422, and return its detail."""
     with pytest.raises(Auth.exceptions.HTTPException) as caught:
-        run_input.validate_run_input(value)
+        run_input.validate_run_input(value, run=run)
     assert caught.value.status_code == 422
     assert CLIENT_VALUE not in str(caught.value.detail)
     return str(caught.value.detail)
@@ -75,20 +75,14 @@ def configurable(**keys) -> dict:
         pytest.param(configurable(state_only_submit=True), id="state-only-submit"),
         pytest.param(configurable(state_only_submit=False), id="state-only-false"),
         pytest.param(
-            {
-                "checkpoint": {
-                    "thread_id": "t",
-                    "checkpoint_ns": "",
-                    "checkpoint_id": "c",
-                    "checkpoint_map": None,
-                }
-            },
-            id="checkpoint-address",
+            {**configurable(thread_id="t", checkpoint_id="c"), "thread_id": "t"},
+            id="route-thread-and-fork",
         ),
+        pytest.param({"checkpoint": {"checkpoint_id": "c"}}, id="checkpoint-id"),
     ],
 )
 def test_accepts_trusted_input(value):
-    run_input.validate_run_input(value)
+    run_input.validate_run_input(value, run=True)
 
 
 @pytest.mark.parametrize(
@@ -101,14 +95,14 @@ def test_accepts_trusted_input(value):
             run_create(
                 assistant_id="chat",
                 input={"messages": []},
-                checkpoint={"checkpoint_ns": "", "checkpoint_id": "c"},
+                checkpoint={"checkpoint_id": "c"},
             ),
             id="edit",
         ),
         pytest.param(
             run_create(
                 assistant_id="chat",
-                checkpoint={"checkpoint_ns": "", "checkpoint_id": "c"},
+                checkpoint={"checkpoint_id": "c"},
             ),
             id="regenerate",
         ),
@@ -127,7 +121,9 @@ def test_accepts_trusted_input(value):
     ],
 )
 def test_accepts_what_aegra_dumps_for_frontend_runs(request_model):
-    run_input.validate_run_input({**request_model.model_dump(), "thread_id": "t"})
+    run_input.validate_run_input(
+        {**request_model.model_dump(), "thread_id": "t"}, run=True
+    )
 
 
 @pytest.mark.parametrize(
@@ -143,6 +139,67 @@ def test_rejects_configurable_keys_not_allowlisted(key):
 def test_rejects_state_only_submit_of_the_wrong_type(value):
     detail = rejected(configurable(state_only_submit=value))
     assert "config.configurable.state_only_submit must be of type bool" in detail
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        pytest.param(
+            {**configurable(thread_id="another-thread"), "thread_id": "t"},
+            id="another-thread",
+        ),
+        pytest.param(configurable(thread_id="t"), id="no-route-thread"),
+    ],
+)
+def test_rejects_a_thread_id_other_than_the_route_thread(value):
+    detail = rejected(value)
+    assert detail == "config.configurable.thread_id must be the thread of the route."
+
+
+@pytest.mark.parametrize(
+    ("key", "value"),
+    [("thread_id", "another-thread"), ("checkpoint_id", "c")],
+)
+def test_rejects_thread_and_checkpoint_ids_at_the_top_of_config(key, value):
+    assert f"config.{key} is not accepted." in rejected({"config": {key: value}})
+
+
+@pytest.mark.parametrize("key", ["thread_id", "checkpoint_id"])
+@pytest.mark.parametrize("value", [1, None, {"id": CLIENT_VALUE}])
+def test_rejects_thread_and_checkpoint_ids_that_are_not_strings(key, value):
+    detail = rejected(configurable(**{key: value}))
+    assert f"config.configurable.{key} must be of type str" in detail
+
+
+@pytest.mark.parametrize("key", ["thread_id", "checkpoint_id"])
+@pytest.mark.parametrize(
+    ("resource", "action"),
+    [
+        ("assistants", "create"),
+        ("assistants", "update"),
+        ("crons", "create"),
+        ("crons", "update"),
+    ],
+)
+async def test_handler_rejects_run_only_keys_outside_a_run(resource, action, key):
+    value = {**configurable(**{key: "t"}), "thread_id": "t"}
+    with pytest.raises(Auth.exceptions.HTTPException) as caught:
+        await handlers.add_owner(ctx(resource, action), value)
+    assert caught.value.status_code == 422
+    assert caught.value.detail == f"config.configurable.{key} is only valid for a run."
+
+
+@pytest.mark.parametrize("key", ["thread_id", "checkpoint_id"])
+def test_rejects_run_only_keys_when_not_a_run(key):
+    detail = rejected(configurable(**{key: "t"}), run=False)
+    assert detail == f"config.configurable.{key} is only valid for a run."
+
+
+@pytest.mark.parametrize("key", ["thread_id", "checkpoint_id"])
+async def test_handler_accepts_run_only_keys_in_a_run(key):
+    value = {**configurable(**{key: "t"}), "thread_id": "t"}
+    result = await handlers.add_owner(ctx("threads", "create_run"), value)
+    assert result["owner"] == USER_ID
 
 
 @pytest.mark.parametrize(
@@ -173,15 +230,18 @@ def test_rejects_a_non_object_configurable():
     )
 
 
-def test_rejects_unknown_checkpoint_keys():
-    detail = rejected({"checkpoint": {"checkpoint_id": "c", "user_id": CLIENT_VALUE}})
-    assert "checkpoint.user_id" in detail
+@pytest.mark.parametrize(
+    "key", ["user_id", "thread_id", "checkpoint_ns", "checkpoint_map"]
+)
+def test_rejects_checkpoint_keys_beyond_the_id(key):
+    detail = rejected({"checkpoint": {"checkpoint_id": "c", key: CLIENT_VALUE}})
+    assert f"checkpoint.{key}" in detail
 
 
 @pytest.mark.parametrize("webhook", [None, ""])
 def test_accepts_no_webhook(webhook):
     """Aegra treats an empty webhook as none and never calls it."""
-    run_input.validate_run_input({"webhook": webhook})
+    run_input.validate_run_input({"webhook": webhook}, run=True)
 
 
 @pytest.mark.parametrize(
@@ -218,7 +278,7 @@ def test_rejects_a_webhook(webhook):
 )
 def test_rejects_the_webhook_of_a_cron(value):
     """Aegra hands the cron events the webhook under the same key."""
-    assert rejected(value) == "webhook is not accepted."
+    assert rejected(value, run=False) == "webhook is not accepted."
 
 
 @pytest.mark.parametrize(
@@ -231,7 +291,7 @@ def test_rejects_the_webhook_of_a_cron(value):
     ],
 )
 def test_accepts_a_resume_command(command):
-    run_input.validate_run_input({"command": command})
+    run_input.validate_run_input({"command": command}, run=True)
 
 
 @pytest.mark.parametrize(
@@ -433,6 +493,72 @@ class TestThreadCommands:
         assert envelope["type"] == "success"
         prepare.assert_awaited_once()
         assert prepare.await_args.args[2].context == {"user_id": USER_ID}
+
+    async def test_run_start_refuses_another_thread_id(self, prepare):
+        envelope = await self.dispatch(
+            "run.start",
+            {
+                "assistant_id": "chat",
+                "input": {},
+                "config": {"configurable": {"thread_id": "someone-elses-thread"}},
+            },
+        )
+        assert envelope["type"] == "error"
+        assert envelope["error"] == "invalid_argument"
+        assert "config.configurable.thread_id" in envelope["message"]
+        prepare.assert_not_awaited()
+
+    # `run.start` params as `@langchain/svelte` 1.x sends them: the thread id
+    # always, the fork point for an edit or regenerate.
+    FORK = "1f0c2a3e-0000-6000-8000-000000000001"
+
+    @pytest.mark.parametrize(
+        ("params", "checkpoint"),
+        [
+            pytest.param(
+                {
+                    "input": {
+                        "messages": [{"type": "human", "content": "hi", "id": "m"}]
+                    }
+                },
+                None,
+                id="turn",
+            ),
+            pytest.param(
+                {
+                    "input": {"messages": [{"type": "human", "content": "hi"}]},
+                    "config": {"configurable": {"checkpoint_id": FORK}},
+                },
+                {"checkpoint_id": FORK},
+                id="edit",
+            ),
+            pytest.param(
+                {"input": None, "config": {"configurable": {"checkpoint_id": FORK}}},
+                {"checkpoint_id": FORK},
+                id="regenerate",
+            ),
+            pytest.param(
+                {
+                    "input": {"phase": "draft"},
+                    "config": {"configurable": {"state_only_submit": True}},
+                    "multitaskStrategy": "enqueue",
+                    "multitask_strategy": "enqueue",
+                },
+                None,
+                id="state-only-submit",
+            ),
+        ],
+    )
+    async def test_run_start_accepts_what_the_frontend_sends(
+        self, prepare, params, checkpoint
+    ):
+        config = params.get("config", {"configurable": {}})
+        config["configurable"]["thread_id"] = "thread-1"
+        envelope = await self.dispatch(
+            "run.start", {**params, "config": config, "assistant_id": "chat"}
+        )
+        assert envelope["type"] == "success"
+        assert prepare.await_args.args[2].checkpoint == checkpoint
 
     async def test_input_respond_rejects_a_state_update(self, prepare):
         envelope = await self.dispatch(
