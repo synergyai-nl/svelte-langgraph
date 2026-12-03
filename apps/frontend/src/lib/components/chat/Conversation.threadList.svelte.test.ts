@@ -437,7 +437,12 @@ describe('<LangGraph threadList={false}>', () => {
 	async function requestsOfAMountARunAndATitle(threadList?: boolean) {
 		const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
 			const path = new URL(input instanceof Request ? input.url : input).pathname;
-			const body = path.endsWith('/search') ? [] : path.endsWith('/titles') ? { title: 'T' } : {};
+			// A list for the thread search and the thread's runs (read as the mount opens busy).
+			const body = /\/(search|runs)$/.test(path)
+				? []
+				: path.endsWith('/titles')
+					? { title: 'T' }
+					: {};
 			return new Response(JSON.stringify(body), {
 				headers: { 'Content-Type': 'application/json' }
 			});

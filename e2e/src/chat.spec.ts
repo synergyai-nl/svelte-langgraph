@@ -462,6 +462,74 @@ test.describe('Runs outlive the page', () => {
 	});
 });
 
+test.describe('A thread whose last run failed', () => {
+	test.beforeEach(async ({ page }) => {
+		await authenticateUser(page);
+		await gotoFreshThread(page);
+	});
+
+	/**
+	 * Sends `message` with a phase the graph refuses: the run fails after the server stored the
+	 * message, and leaves a checkpoint with nodes left to run, which the stream opens as busy.
+	 */
+	async function failRun(page: Page, chat: ChatPage, message: string) {
+		await page.route(
+			'**/threads/*/commands',
+			(route) => {
+				const command = route.request().postDataJSON();
+				command.params.input.phase = 'no-such-phase';
+				return route.continue({ postData: JSON.stringify(command) });
+			},
+			{ times: 1 }
+		);
+		await chat.textInput.fill(message);
+		await chat.textInput.press('Enter');
+		await expect(page.getByTestId('chat-error')).toBeVisible();
+		const threadId = new URL(page.url()).pathname.split('/').at(-1);
+		await expect
+			.poll(async () => {
+				const res = await makeAuthenticatedRequest(page, `/threads/${threadId}/runs`);
+				return ((await res.json()) as Array<{ status: string }>).map((run) => run.status);
+			})
+			.toEqual(['error']);
+	}
+
+	/** Holds the page's read of the thread's runs until the returned function is called. */
+	async function holdRunsRead(page: Page) {
+		let release!: () => void;
+		const held = new Promise<void>((resolve) => (release = resolve));
+		await page.route(
+			(url) => url.pathname.endsWith('/runs'),
+			async (route) => {
+				await held;
+				await route.continue();
+			}
+		);
+		return release;
+	}
+
+	test('opens idle once the server has no replay of the run', async ({ page, chat }) => {
+		const message = `Failed, replay gone ${randomUUID()}`;
+		await failRun(page, chat, message);
+
+		// The server's replay of the run is gone (a restart, or its buffer expired): its event
+		// stream sends nothing, and stays open.
+		let streamed = false;
+		await page.route(`${LANGGRAPH_CONFIG.apiUrl}/threads/*/stream/events`, () => {
+			streamed = true;
+		});
+		const releaseRuns = await holdRunsRead(page);
+		await page.reload();
+
+		// Busy, following a run the server will never end, until the runs read answers.
+		await expect(chat.userMessage(message)).toBeVisible();
+		await expect(chat.stopButton).toBeVisible();
+		await expect.poll(() => streamed).toBe(true);
+		releaseRuns();
+		await expect(chat.sendButton).toBeVisible();
+	});
+});
+
 test.describe('Streaming', () => {
 	test.beforeEach(async ({ page }) => {
 		await authenticateUser(page);

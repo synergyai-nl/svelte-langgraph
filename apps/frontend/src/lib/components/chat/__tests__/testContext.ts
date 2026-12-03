@@ -12,6 +12,9 @@ export function makeMockClient(overrides: Record<string, unknown> = {}): AppClie
 	return {
 		assistants: { getSchemas: vi.fn().mockResolvedValue({ state_schema: null }) },
 		generateTitle: vi.fn().mockResolvedValue({ title: null }),
+		// `Conversation` reads the thread's runs when its history load ends busy; by default the
+		// read never answers, so the stream stays as the test set it.
+		runs: { list: vi.fn(() => new Promise(() => {})) },
 		...overrides
 	} as unknown as AppClient;
 }

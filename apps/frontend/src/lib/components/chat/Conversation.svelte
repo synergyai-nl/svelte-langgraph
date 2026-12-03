@@ -397,6 +397,39 @@
 		void stream.stop();
 	}
 
+	// The stream opens a thread whose checkpoint has nodes left to run as busy, and waits for its
+	// run to end. A failed or cancelled run leaves such a checkpoint too, and once the server's
+	// replay of that run is gone nothing ends the wait (the busy-for-good issue #482). So when the
+	// history load ends busy, one read of the thread's runs: the runs going are the ones the stream
+	// joined; with none going, the stream stops waiting. With `stream.stop()`, not
+	// `stopGeneration`: no reply is marked stopped. A failed read leaves the stream as it was.
+	let joinedRuns: string[] = [];
+	let lookedUp = false;
+	const lookup = new AbortController();
+	onDestroy(() => lookup.abort());
+
+	$effect(() => {
+		if (stream.isThreadLoading || lookedUp) return;
+		lookedUp = true;
+		if (stream.isLoading) untrack(() => void lookUpJoinedRuns());
+	});
+
+	async function lookUpJoinedRuns() {
+		let runs;
+		try {
+			runs = await langGraphClient.runs.list(threadId, { signal: lookup.signal });
+		} catch (error) {
+			if (!lookup.signal.aborted) console.warn("Could not read the thread's runs", error);
+			return;
+		}
+		// A chat action started meanwhile: the stream follows that run now.
+		if (actionStarted) return;
+		joinedRuns = runs
+			.filter((run) => run.status === 'running' || run.status === 'pending')
+			.map((run) => run.run_id);
+		if (joinedRuns.length === 0 && stream.isLoading) void stream.stop();
+	}
+
 	// Forking from this checkpoint replaces the message onwards. The stream's own
 	// `parentCheckpointId` metadata is not used: a Python LangGraph server's `checkpoints`
 	// events lack the fields it reads, and after a history load it gives every message the
