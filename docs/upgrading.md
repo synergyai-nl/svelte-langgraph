@@ -15,6 +15,19 @@ Each entry has this format:
 - **What to do**: numbered steps.
 - **How to check**: one command or request.
 
+## 2026-12-03 — AI messages no longer render images ([#489](https://github.com/synergyai-nl/svelte-langgraph/pull/489))
+
+**What changed.** `ChatMessage` renders a markdown image in an AI message (`![alt](url)`, also inside a link or by reference) as its alt text, not as an `<img>`. The browser fetched such an image as soon as the message showed, which tells the host named in the model's text that the reply was viewed; the request can reveal the viewer's IP address and, depending on the referrer policy, the page it came from. An image with no alt text shows nothing (inside a link, the link has no text). Raw HTML `<img>` already showed as text. There is no option to turn images back on. The `chat-core` registry item ships the new `ChatMessage.svelte`.
+
+**Who is affected.** Apps that installed the chat item and whose agents answer with images. They now see the alt text.
+
+**What to do.**
+
+1. Update `chat-core` (see "Updating" in `apps/frontend/README.md`).
+2. If your agent must show images, edit the body of the `img` snippet in your copy of `ChatMessage.svelte`: render an `<img>` only when `props.src` is on a host you trust (for example compare `new URL(props.src).host` with your own storage host) and keep the alt-text fallback otherwise. `isSafeHref` is not that check: it accepts any `http(s)` host.
+
+**How to check.** Run `moon run frontend:test -- src/lib/components/chat/ChatMessage.svelte.test.ts`. In your app, have the agent answer `![x](https://example.com/p.png)`: the reply shows `x`, the DOM has no `<img>` and the network panel no request to `example.com`.
+
 ## 2026-12-03 — The safe-link check is exported from the client ([#488](https://github.com/synergyai-nl/svelte-langgraph/pull/488))
 
 **What changed.** The client exports `isSafeHref(href)` and `SAFE_LINK_PROTOCOLS` (`svelte-langgraph-client/links.ts`, re-exported from `index.ts`), the check `ChatMessage` applies to links in AI messages (see the safe-link entry of 2026-11-26, #453). `ChatMessage` uses it instead of its own copy. The `chat-core` registry item ships the new `links.ts` and `ChatMessage.svelte`.

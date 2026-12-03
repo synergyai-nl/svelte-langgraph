@@ -188,6 +188,33 @@ describe('ChatMessage', () => {
 		});
 	});
 
+	describe('when an AI message contains images', () => {
+		test.each([
+			['![chart](https://example.com/p.png)', 'chart'],
+			['![chart][r]\n\n[r]: https://example.com/p.png', 'chart'],
+			[
+				'<img src="https://example.com/p.png" alt="chart">',
+				'<img src="https://example.com/p.png" alt="chart">'
+			]
+		])('renders %j as text, not an <img>', (text, shown) => {
+			const { container } = renderAIComponent({ text });
+			expect(container.querySelector('img')).toBeNull();
+			expect(container.querySelector('.prose')?.textContent?.trim()).toBe(shown);
+		});
+
+		test('keeps the link around an image, named by its alt text', () => {
+			const { container } = renderAIComponent({
+				text: '[![chart](https://example.com/p.png)](https://example.com/home)'
+			});
+			expect(container.querySelector('img')).toBeNull();
+			expect(screen.getByRole('link', { name: 'chart' })).toHaveAttribute(
+				'href',
+				'https://example.com/home'
+			);
+			expect(container.querySelector('.prose')?.textContent?.trim()).toBe('chart');
+		});
+	});
+
 	describe('with edit and regenerate handlers', () => {
 		test('offers Edit on a user message', () => {
 			renderUserComponent();

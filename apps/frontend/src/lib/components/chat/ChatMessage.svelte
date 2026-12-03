@@ -90,6 +90,11 @@
 												{@render children?.()}
 											{/if}
 										{/snippet}
+										<!-- The browser fetches an <img> at once, which tells the host named in model output
+											that the reply was viewed. Show the alt text instead. -->
+										{#snippet img(props)}
+											{props.alt}
+										{/snippet}
 									</Markdown>
 								</Card.Content>
 							</Card.Root>
