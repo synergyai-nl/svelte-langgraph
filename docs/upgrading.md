@@ -15,6 +15,19 @@ Each entry has this format:
 - **What to do**: numbered steps.
 - **How to check**: one command or request.
 
+## 2026-12-03 — A thread whose last run failed no longer opens busy for good ([#492](https://github.com/synergyai-nl/svelte-langgraph/pull/492))
+
+**What changed.** When a thread's history load ends busy (its checkpoint has nodes left to run), `Conversation` reads the thread's runs once (`GET /threads/{id}/runs`). With no run `running` or `pending`, it ends the busy state, and marks no reply stopped. If that read fails, the thread stays busy as before and a console warning is logged. Before, a thread whose last run failed or was cancelled stayed busy for good once the server's replay of that run was gone (a restart, or an expired replay buffer). The item ships the new `Conversation.svelte`.
+
+**Who is affected.** Apps that installed the chat item. The server must serve `GET /threads/{id}/runs` for the user; Aegra does.
+
+**What to do.**
+
+1. Update `chat-core` (see "Updating" in `apps/frontend/README.md`).
+2. If your app reads the thread's runs at mount to end this busy state, delete that code.
+
+**How to check.** Run `moon run e2e:test -- src/chat.spec.ts -g "last run failed"`.
+
 ## 2026-11-26 — The composer keeps focus through a run ([#479](https://github.com/synergyai-nl/svelte-langgraph/pull/479))
 
 **What changed.** `MessageComposer` no longer disables its input during a run, so focus stays in it and the user can type the next message; Stop replaces Send and Enter sends nothing until the run ends. Pressing Send or Stop moves focus to the input, as the other button replaces the one pressed. On a phone the keyboard now stays up after sending (it used to close because the input was disabled). A draft typed during a run stays when the run fails or is stopped. A message the server never echoed (refused, or stopped before the echo) still goes back into the input, now as its own paragraph ahead of that draft; a whitespace-only draft is replaced. Retry takes the message out and resends it with its id, and leaves the draft; a late echo also takes it out. Three limits: the put-back can land while the user types (the caret moves, and the next keystroke can go into the restored text); sending the merged input sends one new message with a new id, so if the server did store the first text (its echo comes late), both are kept; and a draft that starts with the same text and a blank line counts as the put-back text. Only `disabled` (the history load, in `Conversation`'s default composition) still turns the input off. The item ships the new `MessageComposer.svelte` and `Conversation.svelte`.
