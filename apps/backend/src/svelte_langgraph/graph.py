@@ -12,7 +12,12 @@ from langchain.agents.middleware.types import (
     ModelRequest,
     ModelResponse,
 )
-from langchain_core.messages import AnyMessage, BaseMessage, HumanMessage
+from langchain_core.messages import (
+    AnyMessage,
+    BaseMessage,
+    HumanMessage,
+    ToolMessage,
+)
 from langchain_core.prompts import ChatPromptTemplate
 from langchain_core.runnables import RunnableConfig
 
@@ -112,12 +117,17 @@ def phase_gate(state: AgentExtendedState, runtime: Runtime) -> dict | None:
       `configurable.state_only_submit`, passed through `RunnableConfig` rather
       than graph state so it's per-invocation and never persisted to the
       checkpoint.
-    - The last message is not a HumanMessage. A field-only submit never adds a
-      message, but accumulated *checkpoint* state can still end in a
-      HumanMessage left over from a prior run that was cancelled or failed
-      before the agent produced an AI reply. Looking only at
-      `state["messages"]` can't tell that apart from a genuine new submission,
-      hence the explicit marker above.
+    - The last message is neither a HumanMessage nor a ToolMessage. A
+      field-only submit never adds a message, but accumulated *checkpoint*
+      state can still end in a HumanMessage left over from a prior run that
+      was cancelled or failed before the agent produced an AI reply. Looking
+      only at `state["messages"]` can't tell that apart from a genuine new
+      submission, hence the explicit marker above.
+
+    A ToolMessage last means "finish the open turn": a run was cut off after a
+    tool result, before the model answered it. Retry resends the question
+    with the same id, which replaces it in place, so the tail stays the tool
+    result. An AI message last means the turn is answered, so the run ends.
     """
     update: dict = {}
 
@@ -134,7 +144,7 @@ def phase_gate(state: AgentExtendedState, runtime: Runtime) -> dict | None:
         return update
 
     messages = state.get("messages", [])
-    if not messages or not isinstance(messages[-1], HumanMessage):
+    if not messages or not isinstance(messages[-1], (HumanMessage, ToolMessage)):
         update["jump_to"] = "end"
         return update
 

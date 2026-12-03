@@ -162,6 +162,32 @@ describe('ChatMessage', () => {
 		});
 	});
 
+	describe('when rendering a stopped AI message', () => {
+		test('labels it Stopped, keeps Copy, and offers no Regenerate or rating', () => {
+			renderWithProviders(ChatMessage, {
+				message: anAIMessage({ stopped: true }),
+				onRegenerate: vi.fn(),
+				onFeedback: vi.fn()
+			});
+			expect(screen.getByTestId('message-stopped')).toHaveTextContent('Stopped');
+			expect(screen.getAllByRole('button').some((b) => b.getAttribute('name') === 'copy')).toBe(
+				true
+			);
+			expect(screen.queryByRole('button', { name: 'Regenerate' })).not.toBeInTheDocument();
+			expect(screen.queryByTitle(/good response/i)).not.toBeInTheDocument();
+		});
+
+		test('labels a stopped reply that has only thinking', () => {
+			renderAIComponent({ text: '', thinking: 'Partial reasoning', stopped: true });
+			expect(screen.getByTestId('message-stopped')).toBeInTheDocument();
+		});
+
+		test('shows no Stopped label on a reply that finished', () => {
+			renderAIComponent();
+			expect(screen.queryByTestId('message-stopped')).not.toBeInTheDocument();
+		});
+	});
+
 	describe('with edit and regenerate handlers', () => {
 		test('offers Edit on a user message', () => {
 			renderUserComponent();

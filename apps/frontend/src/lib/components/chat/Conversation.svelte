@@ -28,8 +28,10 @@
 		error: Error | null;
 		/**
 		 * Start a run. With `text`, sends it as a new user message, whatever it is: guard blank input
-		 * in the UI (`MessageComposer` does). No-op while `isLoading`. Clears `input`, and puts the
-		 * text back when the send fails before the message reaches the thread.
+		 * in the UI (`MessageComposer` does). No-op while `isLoading` or `isThreadLoading`. Clears
+		 * `input`. When the run ends before the client sees the server echo the message (a send
+		 * refused with a 401, or stopped first), the message leaves the list and the text goes back
+		 * into `input`, ahead of a draft typed meanwhile (as its own paragraph).
 		 *
 		 * Without `text`, starts a run with no human message (`{ messages: [] }`), for an agent that
 		 * speaks first or a backend that answers the last human message again. No-op while
@@ -37,13 +39,26 @@
 		 * lands in `error`, as with text.
 		 */
 		submit: (text?: string) => void;
-		/** Resubmit the last user message after a generation error. */
-		retry: () => void;
+		/**
+		 * Repeat the action that failed: a send, an edit, a regenerate, a run without text, or a
+		 * field write (`sync.field(name).set(v)`, with the same value). A sent message goes again
+		 * with its first id: the server replaces a message of the same id, so a message it stored
+		 * already is not stored twice. When a refused send's text was put back in the composer,
+		 * Retry sends it only while it is unchanged (the whole input, or its first paragraph ahead
+		 * of a draft): it takes the text out and leaves the draft. If the user changed it, Retry
+		 * clears the error and leaves `input` as it is. `undefined` while no action failed (a
+		 * failed history load).
+		 */
+		retry: (() => void) | undefined;
 		/** Stop the in-flight run. */
 		stop: () => void;
-		/** Branch-edit a past user message. Returns `false` when it couldn't (e.g. no checkpoint). */
-		edit: (message: Message, newText: string) => boolean;
-		/** Regenerate the AI response following a past message. */
+		/**
+		 * Branch-edit a past user message. Resolves `false` when it couldn't: a run is going, or no
+		 * checkpoint to fork from was found (then `error` says why). Resolves `true` once the run
+		 * has started.
+		 */
+		edit: (message: Message, newText: string) => Promise<boolean>;
+		/** Regenerate this AI response. Without a checkpoint to fork from, sets `error` instead. */
 		regenerate: (message: Message) => void;
 		/** State-sync bindings (`sync.field(name)`) for this thread — see `createStateSync`. */
 		sync: { readonly schema: SchemaStatus; field(name: string): FieldBinding };
@@ -58,20 +73,22 @@
 </script>
 
 <script lang="ts">
-	import { useStream } from '@langchain/svelte';
-	import { SvelteMap } from 'svelte/reactivity';
+	import { useChannelEffect, useMessageMetadata, useStream } from '@langchain/svelte';
+	import { SvelteMap, SvelteSet } from 'svelte/reactivity';
 	import {
 		convertThreadMessage,
-		InvalidData,
+		type AIMessage,
+		toolCallArgs,
+		findForkPoint,
 		isCancellationError,
 		createStateSync,
 		createThreadTitler,
 		type FeedbackScore,
+		type ThreadValues,
 		type ToolMessage
 	} from '#lib/svelte-langgraph-client/index.ts';
 	import MessageComposer from './MessageComposer.svelte';
 	import MessagesList from './MessagesList.svelte';
-	import type { Checkpoint } from '@langchain/langgraph-sdk';
 	import { onDestroy, untrack, type Snippet } from 'svelte';
 	import StateField from './StateField.svelte';
 	import { useLangGraph } from './langGraphContext.svelte.js';
@@ -107,38 +124,106 @@
 	const langGraphClient = ctx.client;
 	const assistantId = ctx.assistantId;
 
-	const stream = useStream({
-		client: langGraphClient,
-		assistantId,
-		threadId,
-		fetchStateHistory: true,
-		reconnectOnMount: true
+	const stream = useStream({ client: langGraphClient, assistantId, threadId });
+
+	// `useMessageMetadata` reads the metadata of one message id, which a getter supplies: point
+	// it at an id, then read `current`. Reading it inside a `$derived` tracks the metadata.
+	let metadataId: string | undefined;
+	const metadata = useMessageMetadata(stream, () => metadataId);
+	function metadataOf(id: string) {
+		metadataId = id;
+		return metadata.current;
+	}
+
+	// Ids of messages whose stored copy carries the run id the backend stamps on an answer, which
+	// makes it rateable. The stream keeps showing its streamed copy of an answer (its content
+	// differs in shape from the stored one), so the stamp is read from the server's `values`.
+	const stampedIds = new SvelteSet<string>();
+	// Ids a server `values` event carried, so the server stored them. The stream marks a sent
+	// message `failed` when its run ends before the echo, and keeps that status when the echo
+	// comes later: the failure can reach the client first, on the lifecycle stream, while the
+	// echo is still on its way on the content stream.
+	const echoedIds = new SvelteSet<string>();
+	// The last plain send whose text went back into the composer (see `submitHumanMessage`).
+	let restoredSend: { id: string; text: string } | undefined;
+	// `bufferSize: 1`: each `values` event is a full state, and only the newest is needed (the
+	// projection's default keeps 4096 for the life of the mount).
+	useChannelEffect(stream, ['values'], {
+		bufferSize: 1,
+		onEvent(event) {
+			for (const message of (event.params.data as ThreadValues).messages ?? []) {
+				if (typeof message.id !== 'string') continue;
+				echoedIds.add(message.id);
+				const metadata = message.response_metadata as { run_id?: unknown } | undefined;
+				if (typeof metadata?.run_id === 'string') stampedIds.add(message.id);
+			}
+			// The echo came after all: the message is the server's, so its text leaves the composer
+			// (a draft stays).
+			if (restoredSend && echoedIds.has(restoredSend.id)) {
+				takeRestored();
+				restoredSend = undefined;
+				// A Retry that only cleared the error is offered again: it now resends this message.
+				// Not over a failure that came since (a field write).
+				if (dismissed && !failed) failed = dismissed;
+				dismissed = undefined;
+			}
+		}
 	});
 
-	const sync = createStateSync({ stream, client: langGraphClient, assistantId });
+	// A field write goes through `run`, so a failed write shows its own error and Retry repeats it.
+	// It is not a chat action: it leaves the chat's error, stopped replies and AI count alone.
+	const sync = createStateSync({
+		stream: {
+			get values() {
+				return stream.values;
+			},
+			submit: (input, options) => run({ kind: 'write', input, options }, input, options)
+		},
+		client: langGraphClient,
+		assistantId
+	});
 
 	let current_input = $state('');
-	let last_user_message = $state('');
+	// An action Retry can repeat. An edit and a regenerate keep their message, and their fork
+	// point once read. Whether a send's text is in the composer is `restoredSend`.
+	type SubmitInput = Parameters<typeof stream.submit>[0];
+	type SubmitOptions = NonNullable<Parameters<typeof stream.submit>[1]>;
+	type Write = Parameters<Parameters<typeof createStateSync>[0]['stream']['submit']>;
+	type Action =
+		| { kind: 'send'; text: string; id: string }
+		| { kind: 'edit'; message: Message; text: string; id: string; forkFrom?: string }
+		| { kind: 'regenerate'; message: Message; forkFrom?: string }
+		| { kind: 'run' }
+		| { kind: 'write'; input: Write[0]; options: Write[1] };
+	// Whether a chat action started on this mount (see `generationError`).
+	let actionStarted = $state(false);
 	let aiMessageCountAtSubmit = $state(0);
 
 	function mapMessages(msgs: typeof stream.messages): Message[] {
-		const toolCallArgs = new SvelteMap<string, Record<string, unknown>>();
+		const argsById = new SvelteMap<string, Record<string, unknown>>();
 		const result: Message[] = [];
 
 		for (const msg of msgs) {
+			// The stream shows a sent message at once and marks it `failed` when its run ended
+			// before the client saw the server echo it (a send refused with a 401, a run stopped
+			// that early): leave it out. A response lost after the server stored the message looks
+			// the same and hides a stored message until a remount; Retry (the Retry issue #444) resends
+			// with the same message id, so the server merges it instead of storing it twice.
+			if (msg.id && !echoedIds.has(msg.id) && metadataOf(msg.id)?.optimisticStatus === 'failed')
+				continue;
 			const m = msg as unknown as Record<string, unknown>;
 
-			if ((m.type === 'ai' || m.type === 'AIMessageChunk') && Array.isArray(m.tool_calls)) {
-				for (const tc of m.tool_calls as Array<{ id?: string; args?: Record<string, unknown> }>) {
-					if (tc.id) toolCallArgs.set(tc.id, tc.args ?? {});
-				}
+			if (m.type === 'ai' || m.type === 'AIMessageChunk') {
+				for (const [id, args] of toolCallArgs(m)) argsById.set(id, args);
 			}
 
 			try {
 				const normalized = m.type === 'AIMessageChunk' ? { ...m, type: 'ai' } : m;
 				const converted = convertThreadMessage(normalized);
 				if (converted.type === 'tool') {
-					(converted as ToolMessage).payload = toolCallArgs.get(converted.id);
+					(converted as ToolMessage).payload = argsById.get(converted.id);
+				} else if (converted.type === 'ai' && stampedIds.has(converted.id)) {
+					converted.rateable = true;
 				}
 				result.push(converted);
 			} catch {
@@ -149,17 +234,56 @@
 		return result;
 	}
 
-	let messages = $derived(mapMessages(stream.messages));
-	let rawMessageById = $derived(
-		new Map(stream.messages.flatMap((m) => (m.id ? ([[m.id, m]] as const) : [])))
-	);
+	// `stream.stop()` drops every message of the run that hasn't finished streaming, so a
+	// stopped reply would leave the screen at once. The current turn's AI messages are kept here
+	// at Stop and shown, marked stopped, while the stream no longer has them. The server never
+	// stored them: the next action clears this, and a remount (reload, thread switch) starts empty.
+	let stoppedReplies = $state.raw<AIMessage[]>([]);
 
+	function withStoppedReplies(converted: Message[]): Message[] {
+		if (stoppedReplies.length === 0) return converted;
+		const ids = new Set(converted.map((m) => m.id));
+		const gone = stoppedReplies.filter((m) => !ids.has(m.id));
+		return [...converted, ...gone.map((m): AIMessage => ({ ...m, stopped: true }))];
+	}
+
+	let messages = $derived(withStoppedReplies(mapMessages(stream.messages)));
+
+	// The last action that failed, and why: its run failed (the submit's `onError`), its submit
+	// threw before the run started, or its fork-point read failed or found no checkpoint. Each
+	// action names itself, so the error shown and what Retry repeats come from one record. A
+	// queued run reports through its own `onError` when it runs, after its submit resolved.
+	// Cleared when the next chat action starts; a field write replaces it only when it fails.
+	let failed = $state.raw<{ action: Action; error: Error }>();
+	// The failure Retry cleared without sending (the user changed the text put back), kept for a
+	// late echo of that send.
+	let dismissed: typeof failed;
+	const asError = (error: unknown) => (error instanceof Error ? error : new Error(String(error)));
+
+	// Every submit goes through here. Resolves `false` when the submit threw before its run
+	// started. A stopped run reports no error (the SDK skips `onError` on abort); a run the server
+	// cancelled is not a failure either.
+	async function run(action: Action, input: SubmitInput, options?: SubmitOptions) {
+		const onError = (error: unknown) => {
+			if (!isCancellationError(error)) failed = { action, error: asError(error) };
+		};
+		try {
+			await stream.submit(input, { ...options, onError });
+			return true;
+		} catch (error) {
+			onError(error);
+			return false;
+		}
+	}
+
+	// `stream.error` holds the last run's failure whoever started it, and a queued write that
+	// runs later resets it. It shows only until a chat action starts on this mount: then it is a
+	// failed history load, with nothing to repeat.
 	let generationError = $derived(
-		!isCancellationError(stream.error) && stream.error != null
-			? stream.error instanceof Error
-				? stream.error
-				: new Error(String(stream.error))
-			: null
+		failed?.error ??
+			(!actionStarted && stream.error != null && !isCancellationError(stream.error)
+				? asError(stream.error)
+				: null)
 	);
 
 	let chat_started = $derived(messages.length > 0 || stream.isLoading || generationError != null);
@@ -167,18 +291,62 @@
 		!stream.isLoading || messages.filter((m) => m.type === 'ai').length > aiMessageCountAtSubmit
 	);
 
-	// `stream.submit` resolves (never rejects) once the run settles; a failure lands in
-	// `stream.error`. A send refused before the run starts (e.g. a 401) settles with an error
-	// and no new human message in the thread, so the text would be lost: put it back in the
-	// composer, unless the user has started typing something else meanwhile.
-	async function submitHumanMessage(text: string) {
-		const humanCountAtSubmit = messages.filter((m) => m.type === 'user').length;
+	// Every chat action that starts a run calls this first (a field write does not): it clears the
+	// stopped replies and the last failure, then counts the AI messages, so `final_answer_started`
+	// waits for a new one. The stopped replies go first: counted, they would make it wait for one
+	// reply too many.
+	function beginAction() {
+		stoppedReplies = [];
+		failed = undefined;
+		dismissed = undefined;
+		actionStarted = true;
 		aiMessageCountAtSubmit = messages.filter((m) => m.type === 'ai').length;
-		await stream.submit({ messages: [{ type: 'human', content: text }] });
-		const humanCount = messages.filter((m) => m.type === 'user').length;
-		if (generationError && humanCount === humanCountAtSubmit && current_input === '') {
-			current_input = text;
+	}
+
+	// `stream.submit` resolves once the run settles, with a failure passed to its `onError`; it
+	// rejects only when it fails before the run starts (setting up the thread), before the message
+	// shows.
+	// Resolves the message's id when the client saw no echo of it (see `mapMessages`), which then
+	// left the list, or when the submit rejected; `undefined` otherwise.
+	async function send(action: Action, text: string, forkFrom: string | undefined, id: string) {
+		const started = await run(
+			action,
+			{ messages: [{ type: 'human', content: text, id }] },
+			{ forkFrom }
+		);
+		if (!started) return id;
+		return !echoedIds.has(id) && metadataOf(id)?.optimisticStatus === 'failed' ? id : undefined;
+	}
+
+	// A send with no echo (refused, or stopped before the echo) would lose the text: it always
+	// goes back into the composer, as its own paragraph ahead of a draft typed meanwhile. A
+	// whitespace-only draft is replaced. This can land while the user types: the caret moves, and
+	// the next keystroke can go into the restored text. Sending the merged input sends one new
+	// message with a new id; if the server did store the first text (its echo comes late), both
+	// are kept. An edit only hides its message, which leaves the old branch shown; its text is
+	// not put back.
+	async function submitHumanMessage(text: string, id: string = crypto.randomUUID()) {
+		beginAction();
+		restoredSend = undefined;
+		const unechoed = await send({ kind: 'send', text, id }, text, undefined, id);
+		if (unechoed) {
+			current_input = current_input.trim() ? `${text}\n\n${current_input}` : text;
+			restoredSend = { id: unechoed, text };
 		}
+	}
+
+	// Takes the text `submitHumanMessage` put back out of the composer, if it is still there
+	// unchanged: the whole input, or its first paragraph ahead of a draft (the draft stays).
+	// Returns whether it did. A draft that starts with the same text and a blank line counts as
+	// the put-back text; that is the same text.
+	function takeRestored() {
+		if (!restoredSend) return false;
+		const { text } = restoredSend;
+		if (current_input === text) current_input = '';
+		else if (current_input.startsWith(`${text}\n\n`))
+			current_input = current_input.slice(text.length + 2).trim();
+		else return false;
+		return true;
 	}
 
 	function submitInput(text?: string) {
@@ -186,62 +354,90 @@
 			submitWithoutMessage();
 			return;
 		}
-		if (stream.isLoading) return;
-		last_user_message = text;
+		if (stream.isLoading || stream.isThreadLoading) return;
 		current_input = '';
-		void submitHumanMessage(text);
+		// Sending the text a refused send put back, unchanged, is a Retry: the same id.
+		void submitHumanMessage(text, restoredSend?.text === text ? restoredSend.id : undefined);
 	}
 
 	function submitWithoutMessage() {
 		if (stream.isLoading || stream.isThreadLoading) return;
-		aiMessageCountAtSubmit = messages.filter((m) => m.type === 'ai').length;
-		void stream.submit({ messages: [] });
+		beginAction();
+		void run({ kind: 'run' }, { messages: [] });
 	}
 
-	function retryGenerationAfterError() {
-		if (!last_user_message) return;
-		// A refused send put the text back in the composer; retrying sends it, so clear it.
-		if (current_input === last_user_message) current_input = '';
-		void submitHumanMessage(last_user_message);
+	// Repeats the failed action. A send whose text is not in the composer (the server stored it,
+	// or its echo came later) is resent as is. A send whose text is still put back, unchanged, is
+	// taken out and resent with the same id; a draft stays. If the user changed that text, Retry
+	// only clears the error. A field write is written again, as a write: no chat action starts.
+	function retry() {
+		const action = failed?.action;
+		if (!action || stream.isLoading || stream.isThreadLoading) return;
+		if (action.kind === 'write') {
+			failed = undefined;
+			void run(action, action.input, action.options);
+		} else if (action.kind === 'run') submitWithoutMessage();
+		else if (action.kind === 'regenerate') void handleRegenerate(action.message, action.forkFrom);
+		else if (action.kind === 'edit')
+			void handleEdit(action.message, action.text, action.id, action.forkFrom);
+		else if (restoredSend?.id !== action.id) void submitHumanMessage(action.text, action.id);
+		else if (takeRestored()) void submitHumanMessage(action.text, action.id);
+		else {
+			dismissed = failed;
+			failed = undefined;
+		}
 	}
 
+	// Keeps the AI messages after the last user message: the replies of the run being stopped.
 	function stopGeneration() {
-		stream.stop();
+		if (stream.isLoading) {
+			const lastUser = messages.findLastIndex((m) => m.type === 'user');
+			stoppedReplies = messages.slice(lastUser + 1).filter((m): m is AIMessage => m.type === 'ai');
+		}
+		void stream.stop();
 	}
 
-	function getParentCheckpoint(message: Message): Checkpoint | null {
-		if (!message.id) throw new InvalidData('Message is missing an id', message);
-		const rawMsg = rawMessageById.get(message.id);
-		if (!rawMsg) throw new InvalidData('Raw message not found for id: ' + message.id, message);
-		const metadata = stream.getMessagesMetadata(rawMsg);
-		if (!metadata)
-			throw new InvalidData('No metadata found for message id: ' + message.id, message);
-		// parent_checkpoint is the state just before this message — branching from it replaces the message onwards
-		return metadata.firstSeenState?.parent_checkpoint ?? null;
+	// Forking from this checkpoint replaces the message onwards. The stream's own
+	// `parentCheckpointId` metadata is not used: a Python LangGraph server's `checkpoints`
+	// events lack the fields it reads, and after a history load it gives every message the
+	// newest checkpoint's parent.
+	// A failed history read, or no fork point (the message is not on the current branch), shows
+	// as the action's failure (Retry repeats the action) and starts nothing.
+	async function forkPoint(message: Message, action: Action): Promise<string | undefined> {
+		failed = undefined;
+		try {
+			const forkFrom = await findForkPoint(langGraphClient, threadId, message.id);
+			if (forkFrom) return forkFrom;
+			failed = { action, error: new Error(`No checkpoint to fork from for message ${message.id}`) };
+		} catch (error) {
+			failed = { action, error: asError(error) };
+		}
+		return undefined;
 	}
 
-	function handleEdit(message: Message, newText: string): boolean {
+	// Retry passes the fork point read before, if any: after a stored edit, the message it
+	// edited is no longer on the current branch, so a second read would find none.
+	async function handleEdit(
+		message: Message,
+		newText: string,
+		id: string = crypto.randomUUID(),
+		known?: string
+	): Promise<boolean> {
 		if (stream.isLoading) return false;
-		const parentCheckpoint = getParentCheckpoint(message);
-		if (!parentCheckpoint) return false;
-		// Snapshot AI count so final_answer_started tracks the new response correctly
-		last_user_message = newText; // keep retry in sync with the edited prompt
-		aiMessageCountAtSubmit = messages.filter((m) => m.type === 'ai').length;
-		stream.submit(
-			{ messages: [{ type: 'human', content: newText }] },
-			{ checkpoint: parentCheckpoint }
-		);
+		const action = { kind: 'edit', message, text: newText, id } as const;
+		const forkFrom = known ?? (await forkPoint(message, action));
+		if (!forkFrom || stream.isLoading) return false;
+		beginAction();
+		void send({ ...action, forkFrom }, newText, forkFrom, id);
 		return true;
 	}
 
-	function handleRegenerate(message: Message) {
+	async function handleRegenerate(message: Message, known?: string) {
 		if (stream.isLoading) return;
-		const parentCheckpoint = getParentCheckpoint(message);
-		if (!parentCheckpoint) return;
-		// last_user_message is intentionally not updated here — retryGenerationAfterError only
-		// applies to user-initiated sends, not regenerations
-		aiMessageCountAtSubmit = messages.filter((m) => m.type === 'ai').length;
-		stream.submit(undefined, { checkpoint: parentCheckpoint });
+		const forkFrom = known ?? (await forkPoint(message, { kind: 'regenerate', message }));
+		if (!forkFrom || stream.isLoading) return;
+		beginAction();
+		void run({ kind: 'regenerate', message, forkFrom }, undefined, { forkFrom });
 	}
 
 	function rateMessage(message: Message, type: FeedbackScore, comment?: string) {
@@ -326,10 +522,12 @@
 			return generationError;
 		},
 		submit: submitInput,
-		retry: retryGenerationAfterError,
+		get retry() {
+			return failed ? retry : undefined;
+		},
 		stop: stopGeneration,
-		edit: handleEdit,
-		regenerate: handleRegenerate,
+		edit: (message, newText) => handleEdit(message, newText),
+		regenerate: (message) => void handleRegenerate(message),
 		sync
 	};
 
@@ -379,6 +577,7 @@
 		<MessageComposer
 			bind:value={() => api.input, (v) => api.setInput(v)}
 			isStreaming={api.isLoading}
+			disabled={api.isThreadLoading}
 			onSubmit={() => api.submit(api.input)}
 			onStop={api.stop}
 		/>

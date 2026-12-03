@@ -1,7 +1,15 @@
 import { randomUUID } from 'node:crypto';
 import { test, expect } from './fixtures/test';
 import { authenticateUser } from './fixtures/auth';
-import { LANGGRAPH_CONFIG, gotoFreshThread } from './fixtures/backend';
+import {
+	LANGGRAPH_CONFIG,
+	getBearerToken,
+	gotoFreshThread,
+	makeAuthenticatedRequest
+} from './fixtures/backend';
+import { fakeRuns } from './fixtures/fakeRun';
+import type { Page } from '@playwright/test';
+import { AppPage, ChatPage } from './pages';
 
 // Opt this file out of fullyParallel. Every test here now starts on its own fresh thread
 // (gotoFreshThread), so none of them share LangGraph thread state; serial mode is kept as
@@ -10,6 +18,20 @@ import { LANGGRAPH_CONFIG, gotoFreshThread } from './fixtures/backend';
 // head while the cancellation test polled `/threads/{id}/state`, failing its positive guard
 // nondeterministically.
 test.describe.configure({ mode: 'default' });
+
+/** How often the page's thread stores a human message `content`, and the AI messages after it. */
+async function stored(page: Page, content: string) {
+	const threadId = new URL(page.url()).pathname.split('/').at(-1);
+	const res = await makeAuthenticatedRequest(page, `/threads/${threadId}/state`);
+	const messages = (await res.json()).values.messages as Array<{ type: string; content: unknown }>;
+	const mine = (m: { type: string; content: unknown }) =>
+		m.type === 'human' && String(m.content) === content;
+	const after = messages.slice(messages.findLastIndex(mine) + 1);
+	return {
+		humans: messages.filter(mine).length,
+		replies: after.filter((m) => m.type === 'ai').length
+	};
+}
 
 test.describe('Sending', () => {
 	test.beforeEach(async ({ page }) => {
@@ -21,12 +43,16 @@ test.describe('Sending', () => {
 		await gotoFreshThread(page);
 	});
 
-	test('user can send a message and receive an AI response', async ({ chat }) => {
+	test('user can send a message and receive an AI response', async ({ page, chat }) => {
 		const message = `Hello ${randomUUID()}`;
 		await chat.textInput.fill(message);
 		await chat.textInput.press('Enter');
 
 		await chat.expectAiReply(message);
+		// The input kept focus through the run: the next message can be typed straight away.
+		await expect(chat.textInput).toBeFocused();
+		await page.keyboard.type('Next');
+		await expect(chat.textInput).toHaveValue('Next');
 	});
 
 	test('clicking the Send button submits the message without a native form navigation', async ({
@@ -54,7 +80,7 @@ test.describe('Sending', () => {
 		// `ConversationApi.submit` sends any text it is given: the composer is the guard.
 		let runRequests = 0;
 		page.on('request', (request) => {
-			if (new URL(request.url()).pathname.endsWith('/runs/stream')) runRequests++;
+			if (new URL(request.url()).pathname.endsWith('/commands')) runRequests++;
 		});
 
 		await chat.textInput.fill('   ');
@@ -70,38 +96,369 @@ test.describe('Sending', () => {
 		expect(runRequests).toBe(1);
 	});
 
-	test('a send refused before the run starts keeps the text and shows the error card', async ({
+	test('a send refused before the run starts goes back ahead of a draft and shows the error card', async ({
 		page,
 		chat
 	}) => {
+		// The refusal waits until a draft is typed: the input stays enabled during the run.
+		let refuse!: () => void;
+		const drafted = new Promise<void>((resolve) => (refuse = resolve));
 		await page.route(
-			'**/runs/stream',
-			(route) =>
-				route.fulfill({
+			'**/threads/*/commands',
+			async (route) => {
+				await drafted;
+				await route.fulfill({
 					status: 401,
 					contentType: 'application/json',
 					body: JSON.stringify({ detail: 'Unauthorized' })
-				}),
+				});
+			},
 			{ times: 1 }
 		);
 
 		const message = `Refused ${randomUUID()}`;
+		const draft = `Draft ${randomUUID()}`;
+		const sent = page.waitForRequest('**/threads/*/commands');
 		await chat.textInput.fill(message);
 		await chat.textInput.press('Enter');
+		await sent;
+		await chat.textInput.pressSequentially(draft);
+		refuse();
 
 		// The localized default text, never the raw `HTTP 401 {...}`.
 		const errorCard = page.getByTestId('chat-error');
 		await expect(errorCard).toContainText('Something went wrong. Try again.');
 		await expect(errorCard).not.toContainText('401');
-		await expect(chat.textInput).toHaveValue(message);
+		// The refused text goes back as its own paragraph, ahead of the draft.
+		await expect(chat.textInput).toHaveValue(`${message}\n\n${draft}`);
 		await expect(chat.userMessage(message)).toHaveCount(0);
 
 		// The default `Conversation` composition passes a retry handler, so Retry shows. The
-		// route refuses only once, so a retry gets through and the restored text leaves the composer.
+		// route refuses only once, so a retry gets through: the refused text leaves the composer
+		// and the draft stays.
 		await errorCard.getByRole('button', { name: 'Retry' }).click();
 		await chat.expectAiReply(message);
 		await expect(errorCard).toHaveCount(0);
+		await expect(chat.textInput).toHaveValue(draft);
+		await expect(chat.userMessage(message)).toHaveCount(1);
+		await expect.poll(() => stored(page, message)).toEqual({ humans: 1, replies: 1 });
+	});
+
+	test("a send the backend's run input check refuses shows the error card and keeps the text", async ({
+		page,
+		chat
+	}) => {
+		// The request goes to the real backend, with a configurable key it refuses: its answer is
+		// a protocol error envelope (HTTP 200), not an HTTP error.
+		await page.route(
+			'**/threads/*/commands',
+			(route) => {
+				const command = route.request().postDataJSON();
+				command.params.config.configurable.user_id = 'someone-else';
+				return route.continue({ postData: JSON.stringify(command) });
+			},
+			{ times: 1 }
+		);
+		const refusal = page.waitForResponse((res) => res.url().endsWith('/commands'));
+
+		const message = `Refused by the backend ${randomUUID()}`;
+		await chat.textInput.fill(message);
+		await chat.textInput.press('Enter');
+
+		expect(await (await refusal).json()).toMatchObject({
+			type: 'error',
+			error: 'invalid_argument'
+		});
+		await expect(page.getByTestId('chat-error')).toContainText('Something went wrong. Try again.');
+		await expect(chat.textInput).toHaveValue(message);
+		await expect(chat.userMessage(message)).toHaveCount(0);
+	});
+
+	test('a run that fails after the server stored the message keeps the message, not the text', async ({
+		page,
+		chat
+	}) => {
+		// The run's `values` carry the message, so it is the server's: it stays in the list and
+		// the composer stays empty.
+		const runs = await fakeRuns(page, (sent) => ({
+			first: [
+				{ method: 'values', data: { messages: [{ type: 'human', ...sent }] } },
+				{ method: 'lifecycle', data: { event: 'failed', error: 'Boom' } }
+			]
+		}));
+
+		const message = `Created then failed ${randomUUID()}`;
+		await chat.textInput.fill(message);
+		await chat.textInput.press('Enter');
+
+		await expect(page.getByTestId('chat-error')).toBeVisible();
+		await expect(chat.userMessage(message)).toHaveCount(1);
 		await expect(chat.textInput).toHaveValue('');
+		await runs.close();
+	});
+});
+
+test.describe('Retry resends with the same message id', () => {
+	test.beforeEach(async ({ page }) => {
+		await authenticateUser(page);
+		await gotoFreshThread(page);
+	});
+
+	/**
+	 * Sends `message` with the first `run.start` going through `handler`, which leaves it stored
+	 * without an answer and the error card shown; runs `repair`, then Retry. The thread must then
+	 * hold the message once, with a reply.
+	 */
+	async function failStoredThenRetry(
+		page: Page,
+		chat: ChatPage,
+		message: string,
+		handler: Parameters<Page['route']>[1],
+		repair = async () => {}
+	) {
+		await page.route('**/threads/*/commands', handler, { times: 1 });
+		await chat.textInput.fill(message);
+		await chat.textInput.press('Enter');
+		await expect(page.getByTestId('chat-error')).toBeVisible();
+		await expect.poll(() => stored(page, message)).toEqual({ humans: 1, replies: 0 });
+		await repair();
+		await page.getByTestId('chat-error').getByRole('button', { name: 'Retry' }).click();
+		await chat.expectAiReply(message);
+		await expect(chat.userMessage(message)).toHaveCount(1);
+		await expect.poll(() => stored(page, message)).toEqual({ humans: 1, replies: 1 });
+	}
+
+	test('after a run that failed once the server stored the message', async ({ page, chat }) => {
+		// A phase the graph refuses, stored with the message: the run fails after storing it.
+		const badPhase: Parameters<Page['route']>[1] = (route) => {
+			const command = route.request().postDataJSON();
+			command.params.input.phase = 'no-such-phase';
+			return route.continue({ postData: JSON.stringify(command) });
+		};
+		// Then a state-only run writes a valid phase, as the phase field does.
+		const repair = async () => {
+			const threadId = new URL(page.url()).pathname.split('/').at(-1);
+			const fix = await page.request.post(
+				`${LANGGRAPH_CONFIG.apiUrl}/threads/${threadId}/runs/wait`,
+				{
+					headers: { Authorization: `Bearer ${await getBearerToken(page)}` },
+					data: {
+						assistant_id: 'chat',
+						input: { phase: 'research' },
+						config: { configurable: { state_only_submit: true } }
+					}
+				}
+			);
+			expect(fix.ok()).toBeTruthy();
+		};
+		await failStoredThenRetry(page, chat, `Stored then failed ${randomUUID()}`, badPhase, repair);
+	});
+
+	test('after a send whose response was lost', async ({ page, chat }) => {
+		// The server stores the message (a state-only run: no answer yet); the page gets a 502.
+		await failStoredThenRetry(page, chat, `Response lost ${randomUUID()}`, async (route) => {
+			const command = route.request().postDataJSON();
+			command.params.config.configurable.state_only_submit = true;
+			await route.fetch({ postData: JSON.stringify(command) });
+			await route.fulfill({ status: 502, body: 'Bad gateway' });
+		});
+		await expect(chat.textInput).toHaveValue('');
+	});
+
+	test('after a run that failed after a tool call', async ({ page, chat }) => {
+		// The server stores the question, a tool call and its result, and the run fails before the
+		// model answers. A state-only run with that input stands in for it; the page gets a 502.
+		// Retry resends the question with its id, so the tool result stays last.
+		const message = `Tool then failed ${randomUUID()}`;
+		const threadId = new URL(page.url()).pathname.split('/').at(-1);
+		const types = async () => {
+			const res = await makeAuthenticatedRequest(page, `/threads/${threadId}/state`);
+			const messages = (await res.json()).values.messages as Array<{
+				type: string;
+				content: unknown;
+				tool_calls?: unknown[];
+			}>;
+			return messages.map((m) =>
+				m.type === 'human' && String(m.content) === message
+					? 'question'
+					: m.type === 'ai' && m.tool_calls?.length
+						? 'tool call'
+						: m.type
+			);
+		};
+		await page.route(
+			'**/threads/*/commands',
+			async (route) => {
+				const command = route.request().postDataJSON();
+				const [question] = command.params.input.messages;
+				command.params.input.messages = [
+					question,
+					{
+						type: 'ai',
+						content: '',
+						id: randomUUID(),
+						tool_calls: [{ id: 'call_e2e', name: 'get_weather', args: { city: 'London' } }]
+					},
+					{
+						type: 'tool',
+						content: 'Sunny',
+						name: 'get_weather',
+						tool_call_id: 'call_e2e',
+						id: randomUUID()
+					}
+				];
+				command.params.config.configurable.state_only_submit = true;
+				await route.fetch({ postData: JSON.stringify(command) });
+				await expect.poll(types).toEqual(['question', 'tool call', 'tool']);
+				await expect
+					.poll(async () => {
+						const res = await makeAuthenticatedRequest(page, `/threads/${threadId}/runs`);
+						const runs = (await res.json()) as Array<{ status: string }>;
+						return runs.length > 0 && runs.every((run) => run.status === 'success');
+					})
+					.toBe(true);
+				await route.fulfill({ status: 502, body: 'Bad gateway' });
+			},
+			{ times: 1 }
+		);
+		await chat.textInput.fill(message);
+		await chat.textInput.press('Enter');
+		await expect(page.getByTestId('chat-error')).toBeVisible();
+
+		await page.getByTestId('chat-error').getByRole('button', { name: 'Retry' }).click();
+		await chat.expectAiReply(message);
+		await expect(chat.userMessage(message)).toHaveCount(1);
+		await expect.poll(types).toEqual(['question', 'tool call', 'tool', 'ai']);
+	});
+});
+
+test.describe('History load', () => {
+	test.beforeEach(async ({ page }) => {
+		await authenticateUser(page);
+	});
+
+	test('a thread shows its stored messages after a reload; the composer waits for them', async ({
+		page,
+		chat
+	}) => {
+		const threadId = await gotoFreshThread(page);
+		const message = `Stored ${randomUUID()}`;
+		await chat.textInput.fill(message);
+		await chat.textInput.press('Enter');
+		await chat.expectAiReply(message);
+
+		let releaseHistory!: () => void;
+		const historyGate = new Promise<void>((resolve) => (releaseHistory = resolve));
+		await page.route(`${LANGGRAPH_CONFIG.apiUrl}/threads/${threadId}/state`, async (route) => {
+			await historyGate;
+			await route.continue();
+		});
+		await page.reload();
+		await expect(chat.historyLoading).toBeVisible();
+		await expect(chat.textInput).toBeDisabled();
+		await expect(chat.sendButton).toBeDisabled();
+
+		releaseHistory();
+		await expect(chat.userMessage(message)).toBeVisible();
+		await expect(chat.aiMessage(message)).toBeVisible();
+		await expect(chat.textInput).toBeEnabled();
+	});
+});
+
+test.describe('Runs outlive the page', () => {
+	test.beforeEach(async ({ page }) => {
+		await authenticateUser(page);
+		await gotoFreshThread(page);
+	});
+
+	async function runStatuses(page: Page, threadId: string): Promise<string[]> {
+		const res = await makeAuthenticatedRequest(page, `/threads/${threadId}/runs`);
+		expect(res.ok()).toBeTruthy();
+		return ((await res.json()) as Array<{ status: string }>).map((run) => run.status);
+	}
+
+	/**
+	 * Starts a ~13 s echo (see 'Streaming') and waits for its head, then checks on the server that
+	 * the run is still going, so the step that follows happens mid-run. Returns the echo's tail.
+	 */
+	async function startLongReply(page: Page, chat: ChatPage, threadId: string): Promise<string> {
+		const testInput = Array.from({ length: 8 }, () => randomUUID().replace(/-/g, '')).join('');
+		await chat.textInput.fill(testInput);
+		await chat.textInput.press('Enter');
+		await expect(chat.aiMessage(testInput.slice(0, 20))).toBeVisible({ timeout: 30_000 });
+		expect(await runStatuses(page, threadId)).toEqual(['running']);
+		return testInput.slice(-20);
+	}
+
+	const currentThread = (page: Page) => new URL(page.url()).pathname.split('/').at(-1)!;
+
+	test('reloading mid-reply shows the reply, then the chat goes on', async ({ page, chat }) => {
+		test.setTimeout(90_000);
+		const tail = await startLongReply(page, chat, currentThread(page));
+
+		await page.reload();
+
+		// The page joins the run again from the thread's state: busy until the reply is whole.
+		await expect(chat.stopButton).toBeVisible();
+		await chat.expectAiReply(tail, { timeout: 45_000 });
+
+		const next = `After the reload ${randomUUID()}`;
+		await chat.textInput.fill(next);
+		await chat.textInput.press('Enter');
+		await chat.expectAiReply(next);
+	});
+
+	test('coming back to a conversation before its run ends shows the reply', async ({
+		page,
+		chat,
+		sidebar
+	}) => {
+		test.setTimeout(90_000);
+		const threadId = currentThread(page);
+		const tail = await startLongReply(page, chat, threadId);
+
+		await sidebar.newChatButton.click();
+		await page.waitForURL((url) => !url.pathname.endsWith(threadId));
+		expect(await runStatuses(page, threadId)).toEqual(['running']);
+		await sidebar.threadLink(threadId).click();
+		await page.waitForURL((url) => url.pathname.endsWith(threadId));
+
+		await expect(chat.stopButton).toBeVisible();
+		await chat.expectAiReply(tail, { timeout: 45_000 });
+	});
+
+	test('a second page on the same thread follows a run that is going', async ({ page, chat }) => {
+		test.setTimeout(90_000);
+		const tail = await startLongReply(page, chat, currentThread(page));
+
+		// Same browser context: the same signed-in user, and no state from the first page.
+		const second = await page.context().newPage();
+		await second.goto(page.url());
+		await second.waitForSelector('body.started');
+		const other = new ChatPage(new AppPage(second));
+
+		await expect(other.aiMessage(tail)).toHaveCount(0);
+		await expect(other.stopButton).toBeVisible();
+		await other.expectAiReply(tail, { timeout: 45_000 });
+		await chat.expectAiReply(tail);
+		await second.close();
+	});
+
+	test('leaving mid-run does not cancel the run', async ({ page, chat, sidebar }) => {
+		test.setTimeout(90_000);
+		const threadId = currentThread(page);
+		const tail = await startLongReply(page, chat, threadId);
+
+		// Client-side navigation unmounts the conversation, which disposes its stream.
+		await sidebar.newChatButton.click();
+		await page.waitForURL((url) => !url.pathname.endsWith(threadId));
+
+		await expect(async () => {
+			expect(await runStatuses(page, threadId)).toEqual(['success']);
+		}).toPass({ timeout: 45_000 });
+
+		await sidebar.threadLink(threadId).click();
+		await expect(chat.aiMessage(tail)).toBeVisible();
 	});
 });
 
@@ -137,15 +494,15 @@ test.describe('Streaming', () => {
 		const aiWithTail = chat.aiMessage(tailEcho);
 
 		// The echo's head must appear in an AI bubble mid-run: before its tail
-		// exists and while the input is still disabled (run in flight). The
+		// exists and while Stop is still shown (run in flight). The
 		// generous timeout only tolerates first-token latency (cold dev server);
 		// incrementality itself is enforced by the two assertions that follow,
 		// which must hold at whatever moment the partial first renders.
 		await expect(aiWithPartial.first()).toBeVisible({ timeout: 30_000 });
 		await expect(aiWithTail).toHaveCount(0);
-		await expect(chat.textInput).toBeDisabled();
+		await expect(chat.stopButton).toBeVisible();
 
-		// The run then completes normally: full echo present, input re-enabled.
+		// The run then completes normally: full echo present, Send back.
 		await chat.expectAiReply(tailEcho, { timeout: 45_000 });
 	});
 });
@@ -298,7 +655,7 @@ test.describe('Regenerate message', () => {
 		}
 		expect(after?.id, 'regenerate must produce a new AI message id').not.toBe(before!.id);
 
-		// The UI settles with a visible answer and the input re-enabled.
+		// The UI settles with a visible answer and Send back.
 		await chat.expectAiReply(question);
 	});
 });
@@ -336,7 +693,11 @@ test.describe('Cancellation', () => {
 		await gotoFreshThread(page);
 	});
 
-	test('user can cancel a running generation', async ({ page, chat }) => {
+	/**
+	 * Sends a long echo, waits for its head, and clicks Stop. Returns the sent text and the
+	 * partial reply.
+	 */
+	async function stopMidReply(chat: ChatPage) {
 		// Long unique input — ai-mock echoes it back character-by-character with a
 		// 10ms delay per chunk, giving a ~5s streaming window to click stop.
 		const testInput = randomUUID().replace(/-/g, '').repeat(16); // ~512 hex chars
@@ -347,22 +708,71 @@ test.describe('Cancellation', () => {
 
 		// Wait for the stop button to appear — confirms streaming is active.
 		// The stop button only renders when isStreaming=true; the send button renders otherwise.
-		const stopButton = chat.stopButton;
-		await expect(stopButton).toBeVisible();
+		await expect(chat.stopButton).toBeVisible();
 
 		// Also confirm partial AI content has started arriving (the generous timeout only
 		// tolerates first-token latency, as in the streaming test)
 		const partialReply = chat.aiMessage(partialEcho);
 		await expect(partialReply).toBeVisible({ timeout: 30_000 });
 
-		await stopButton.click();
+		await chat.stopButton.click();
+		// is_streaming=false → Send back
+		await expect(chat.sendButton).toBeVisible();
+		return { testInput, partialReply };
+	}
 
-		// Partial content is preserved after stopping
+	test('user can cancel a running generation', async ({ page, chat }) => {
+		const { testInput, partialReply } = await stopMidReply(chat);
+
+		// The partial reply stays, labelled Stopped. The server never stored it, so it offers
+		// no rating and no Regenerate. The question stays.
+		await expect(partialReply).toBeVisible();
+		await expect(partialReply.getByTestId('message-stopped')).toHaveText('Stopped');
+		await partialReply.hover();
+		await expect(partialReply.locator('button[name="copy"]')).toBeVisible();
+		await expect(chat.feedbackButtons(partialReply).up).toHaveCount(0);
+		await expect(chat.feedbackButtons(partialReply).down).toHaveCount(0);
+		await expect(partialReply.getByTitle(/regenerate/i)).toHaveCount(0);
+		await expect(chat.userMessage(testInput)).toBeVisible();
+
+		// No error shown
+		await expect(page.getByRole('alert')).not.toBeVisible();
+	});
+
+	test('a stopped reply is gone after a reload', async ({ page, chat }) => {
+		const threadId = new URL(page.url()).pathname.split('/').at(-1)!;
+		const { testInput, partialReply } = await stopMidReply(chat);
 		await expect(partialReply).toBeVisible();
 
-		// is_streaming=false → input re-enabled, no error shown
+		// Once the run has ended on the server, so the reload doesn't join it again.
+		await expect
+			.poll(async () => {
+				const res = await makeAuthenticatedRequest(page, `/threads/${threadId}/runs`);
+				const runs = (await res.json()) as Array<{ status: string }>;
+				return runs.some((run) => run.status === 'pending' || run.status === 'running');
+			})
+			.toBe(false);
+
+		await page.reload();
+
+		// The cancelled run never stored the partial reply, and the page's copy went with it.
+		await expect(chat.userMessage(testInput)).toBeVisible();
 		await expect(chat.textInput).toBeEnabled();
-		await expect(page.getByRole('alert')).not.toBeVisible();
+		await expect(partialReply).toHaveCount(0);
+		await expect(chat.root.getByTestId('message-stopped')).toHaveCount(0);
+	});
+
+	test('a stopped reply is gone after the next send', async ({ chat }) => {
+		const { partialReply } = await stopMidReply(chat);
+		await expect(partialReply).toBeVisible();
+
+		const next = `After the stop ${randomUUID()}`;
+		await chat.textInput.fill(next);
+		await chat.textInput.press('Enter');
+
+		await expect(partialReply).toHaveCount(0);
+		await chat.expectAiReply(next);
+		await expect(chat.root.getByTestId('message-stopped')).toHaveCount(0);
 	});
 
 	test('cancelling a generation stops the run server-side (not just the stream)', async ({
@@ -403,7 +813,7 @@ test.describe('Cancellation', () => {
 		await stopButton.click();
 
 		// Confirm client-side streaming has stopped
-		await expect(chat.textInput).toBeEnabled();
+		await expect(chat.sendButton).toBeVisible();
 
 		// By now streaming has started and stopped, so the token must be set
 		expect(capturedToken).toBeTruthy();
@@ -501,30 +911,23 @@ test.describe('History backlog rendering', () => {
 	});
 
 	/**
-	 * Builds a minimal `ThreadState[]` response for the `/threads/{id}/history` endpoint.
-	 *
-	 * Mirrors `buildHistoryState` in thinking.spec.ts: a single-element history list
-	 * short-circuits the SDK's branch-sequence computation (`history.length <= 1` in
-	 * `@langchain/langgraph-sdk`'s `getBranchSequence`), so no parent/child checkpoint
-	 * wiring is required beyond a plausible-looking checkpoint object — `parent_checkpoint:
-	 * null` alone produces a valid one-node tree.
+	 * A minimal `ThreadState` for the `/threads/{id}/state` endpoint, which the stream reads to
+	 * load a thread. `next: []` marks it idle, so the stream opens no event stream for it.
 	 */
-	function buildHistoryState(messages: unknown[]) {
-		return [
-			{
-				values: { messages },
-				next: [],
-				tasks: [],
-				metadata: {},
-				created_at: new Date(0).toISOString(),
-				checkpoint: { thread_id: 'test-thread-id', checkpoint_ns: '', checkpoint_id: 'ckpt-1' },
-				parent_checkpoint: null
-			}
-		];
+	function buildThreadState(messages: unknown[]) {
+		return {
+			values: { messages },
+			next: [],
+			tasks: [],
+			metadata: {},
+			created_at: new Date(0).toISOString(),
+			checkpoint: { thread_id: 'test-thread-id', checkpoint_ns: '', checkpoint_id: 'ckpt-1' },
+			parent_checkpoint: null
+		};
 	}
 
 	/**
-	 * `count` alternating human/ai messages, as returned by the (mocked) thread-history
+	 * `count` alternating human/ai messages, as returned by the (mocked) thread-state
 	 * endpoint. `convertThreadMessage` (apps/frontend/src/lib/langgraph/utils.ts) only reads
 	 * `type`, `content`, and `id` for rendering; the extra fields mirror the shape real AI
 	 * messages carry (see `historyAiMessage` in thinking.spec.ts).
@@ -552,8 +955,8 @@ test.describe('History backlog rendering', () => {
 		chat,
 		sidebar
 	}) => {
-		// Target thread: history will be mocked below. Left empty on the real backend —
-		// the mocked `/history` response is the only source of its 60 messages.
+		// Target thread: its state will be mocked below. Left empty on the real backend —
+		// the mocked `/state` response is the only source of its 60 messages.
 		const threadA = await gotoFreshThread(page);
 		// A second fresh thread to navigate through, so clicking threadA's sidebar row
 		// below is a real navigation (not a no-op) that triggers the history refetch.
@@ -566,12 +969,12 @@ test.describe('History backlog rendering', () => {
 
 		let releaseHistory!: () => void;
 		const historyGate = new Promise<void>((resolve) => (releaseHistory = resolve));
-		await page.route(`${LANGGRAPH_CONFIG.apiUrl}/threads/${threadA}/history`, async (route) => {
+		await page.route(`${LANGGRAPH_CONFIG.apiUrl}/threads/${threadA}/state`, async (route) => {
 			await historyGate;
 			await route.fulfill({
 				status: 200,
 				contentType: 'application/json',
-				body: JSON.stringify(buildHistoryState(messages))
+				body: JSON.stringify(buildThreadState(messages))
 			});
 		});
 

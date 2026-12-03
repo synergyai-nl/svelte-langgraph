@@ -20,6 +20,7 @@
 	 */
 	import { onDestroy } from 'svelte';
 	import type { Snippet } from 'svelte';
+	import type { RequestHook } from '@langchain/langgraph-sdk';
 	import {
 		createClient,
 		getOrCreateAssistant,
@@ -42,11 +43,25 @@
 		token?: TokenSource;
 		/** Extra request headers. Derived on their serialized *contents*, like `token`, so an inline object literal doesn't mint a new client on every re-render. */
 		headers?: Record<string, string>;
+		/**
+		 * The SDK's own `onRequest`: runs once per SDK request after the bearer is set (HTTP retries
+		 * reuse its result; stream reconnects call it again) and may return a changed `RequestInit`.
+		 * The title and feedback routes do not pass through it. Read per request, so a new function
+		 * never mints a new client. No effect with `client`.
+		 */
+		onRequest?: RequestHook;
 		/** Escape hatch: supply a pre-built client directly. Always wins over `url`/`token`/`headers`. */
 		client?: AppClient;
-		/** Graph id used to resolve/create the assistant. Defaults to `'chat'`. */
+		/**
+		 * Graph id used to resolve/create the assistant, to tag new threads (`metadata.graph_id`) and
+		 * to filter the thread list. Defaults to `'chat'`.
+		 */
 		graph?: string;
-		/** Skip assistant resolution entirely and use this id. */
+		/**
+		 * Skip assistant resolution entirely and use this id. `graph` must still name this
+		 * assistant's graph: it tags new threads and filters the list, and the server re-tags a
+		 * thread with the assistant's graph on its first run, which would drop it from the list.
+		 */
 		assistantId?: string;
 		/** Controlled active thread id. Omit for uncontrolled (internal) mode; pass `null`/a string to control it. */
 		activeThreadId?: string | null;
@@ -58,6 +73,12 @@
 		 * route, see the README's "Backend routes"): no thread titles are requested. Defaults to `true`.
 		 */
 		titles?: boolean;
+		/**
+		 * Set `false` for an app without a thread list: no `POST {url}/threads/search` is sent, not at
+		 * start, after a run or after a title. Titles still follow `titles`. A `ThreadList` rendered
+		 * anyway shows its empty state. Set at mount. Defaults to `true`.
+		 */
+		threadList?: boolean;
 		children: Snippet;
 	}
 
@@ -65,6 +86,7 @@
 		url,
 		token,
 		headers,
+		onRequest,
 		client: clientProp,
 		graph = 'chat',
 		assistantId: assistantIdProp,
@@ -72,13 +94,14 @@
 		onThreadChange,
 		hrefFor,
 		titles = true,
+		threadList = true,
 		children
 	}: Props = $props();
 
 	// Captured once, from the *initial* props: whether the owned `ThreadListState` should start
 	// in the loading state (SSR — see `ThreadListOptions.initialLoading`, and `+layout.svelte`'s
 	// existing `Boolean(page.data.session)` precedent).
-	const ctx = new LangGraphContext({ initialLoading: Boolean(token || clientProp) });
+	const ctx = new LangGraphContext({ initialLoading: threadList && Boolean(token || clientProp) });
 	setLangGraphContext(ctx);
 
 	// Derive the client on the token *string* (not a session object) so navigations that keep the
@@ -93,21 +116,29 @@
 	// `$derived` whose value is unchanged (`===`) doesn't propagate — so `derivedClient` below
 	// reads only `headersKey`, never `headers` itself. Key order counts as a change; harmless,
 	// since an inline literal keeps its order across re-renders.
+	//
+	// `onRequest` is not read here at all: `forwardRequest` reads the current prop per request.
 	const headersKey = $derived(headers ? JSON.stringify(headers) : '');
+	const forwardRequest: RequestHook = (requestUrl, init) =>
+		onRequest ? onRequest(requestUrl, init) : init;
 	let derivedClient = $derived.by(
 		() =>
 			clientProp ??
 			(token
-				? createClient(url ?? '', token, headersKey ? JSON.parse(headersKey) : undefined)
+				? createClient(url ?? '', token, headersKey ? JSON.parse(headersKey) : undefined, {
+						onRequest: forwardRequest
+					})
 				: undefined)
 	);
 
 	$effect(() => {
-		ctx.setClient(derivedClient);
+		ctx.setClient(derivedClient, graph);
 	});
 
+	// `threadList={false}`: the list never gets a client, so its loads, refreshes and pin fetches
+	// are all no-ops.
 	$effect(() => {
-		ctx.threadList.setClient(derivedClient ?? null);
+		ctx.threadList.setClient(threadList ? (derivedClient ?? null) : null, graph);
 	});
 
 	$effect(() => {

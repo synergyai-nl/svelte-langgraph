@@ -1,4 +1,10 @@
-import { Client, type Thread } from '@langchain/langgraph-sdk';
+import {
+	Client,
+	type Metadata,
+	type RequestHook,
+	type Thread,
+	type ThreadState
+} from '@langchain/langgraph-sdk';
 import { apiEndpoint, normalizeApiUrl } from './apiUrl';
 import type { FeedbackScore, ThreadValues } from './types';
 import type { TitleClient, TitleMessage } from './threadTitle';
@@ -51,11 +57,16 @@ export type TokenSource = string | null | (() => Promise<string | null> | string
  * @param token - Bearer token sent as the `Authorization` header, when provided. A function is
  * called before every request; when it returns null the request carries no `Authorization`.
  * @param headers - Additional default headers, merged in under `Authorization`.
+ * @param options.onRequest - The SDK's own `onRequest`, run once per SDK request after the bearer
+ * is set (HTTP retries reuse its result; stream reconnects call it again); it may return a changed
+ * `RequestInit`. The title and feedback routes do not pass through it. An error it throws fails
+ * the request.
  */
 export function createClient(
 	url: string,
 	token?: TokenSource,
-	headers?: Record<string, string>
+	headers?: Record<string, string>,
+	{ onRequest }: { onRequest?: RequestHook } = {}
 ): AppClient {
 	const baseUrl = normalizeApiUrl(url);
 	const readToken = typeof token === 'function' ? token : undefined;
@@ -75,13 +86,16 @@ export function createClient(
 		apiUrl: baseUrl,
 		timeoutMs: 5000, // Increased from 2000ms for CI reliability
 		onRequest:
-			readToken &&
-			(async (_url, init) => {
-				// The SDK has merged its timeout and the caller's signal into `init.signal`.
-				const bearer = await (init.signal ? abortable(readToken(), init.signal) : readToken());
-				const requestHeaders = new Headers(init.headers);
-				if (bearer) requestHeaders.set('Authorization', `Bearer ${bearer}`);
-				return { ...init, headers: requestHeaders };
+			(readToken || onRequest) &&
+			(async (requestUrl, init) => {
+				if (readToken) {
+					// The SDK has merged its timeout and the caller's signal into `init.signal`.
+					const bearer = await (init.signal ? abortable(readToken(), init.signal) : readToken());
+					const requestHeaders = new Headers(init.headers);
+					if (bearer) requestHeaders.set('Authorization', `Bearer ${bearer}`);
+					init = { ...init, headers: requestHeaders };
+				}
+				return onRequest ? onRequest(requestUrl, init) : init;
 			})
 	});
 
@@ -122,24 +136,104 @@ export function createClient(
 	});
 }
 
-export async function getOrCreateThread(client: Client): Promise<Thread<ThreadValues>> {
+/** A caller's own thread for {@link getOrCreateThread}. */
+export interface ThreadOptions {
+	/** Use this thread: created when missing, otherwise returned as it is. */
+	threadId?: string;
+	/**
+	 * Written onto a thread this call creates, never onto an existing one, with `graph_id` set to
+	 * `graphId` over the same key: the thread list filters on it, and the server stamps it again on
+	 * every run. Without `threadId` it is also the reuse filter.
+	 */
+	metadata?: Metadata;
+}
+
+/**
+ * With `threadId`, one create request that does nothing when the thread exists
+ * (`ifExists: 'do_nothing'`). Without it, the most recently updated idle thread of `graphId`
+ * whose metadata matches, or a new one. Errors (a 409 for another user's id, 403, network) reach
+ * the caller unchanged.
+ */
+export async function getOrCreateThread(
+	client: Client,
+	graphId: string,
+	{ threadId, metadata }: ThreadOptions = {}
+): Promise<Thread<ThreadValues>> {
+	// `!== undefined`: an empty id must reach the server and be refused, not reuse a thread.
+	if (threadId !== undefined) {
+		return (await client.threads.create({
+			graphId,
+			metadata,
+			threadId,
+			ifExists: 'do_nothing'
+		})) as Thread<ThreadValues>;
+	}
 	const threads = await client.threads.search({
-		metadata: { graph_id: 'chat' },
+		metadata: { ...metadata, graph_id: graphId },
 		status: 'idle',
 		limit: 1,
 		sortBy: 'updated_at',
 		sortOrder: 'desc'
 	});
-	return threads.length ? (threads[0] as Thread<ThreadValues>) : createThread(client);
+	return threads.length
+		? (threads[0] as Thread<ThreadValues>)
+		: createThread(client, graphId, metadata);
 }
 
 /**
- * Unconditionally create a new thread.
+ * Unconditionally create a new thread of `graphId`; `graph_id` wins over the same key in
+ * `metadata`.
  * Distinct from getOrCreateThread, which deliberately reuses the most recently updated *idle*
  * thread. "New chat" means new — reuse would drop the user back into the conversation they left.
  */
-export async function createThread(client: Client): Promise<Thread<ThreadValues>> {
-	return (await client.threads.create({ metadata: { graph_id: 'chat' } })) as Thread<ThreadValues>;
+export async function createThread(
+	client: Client,
+	graphId: string,
+	metadata?: Metadata
+): Promise<Thread<ThreadValues>> {
+	return (await client.threads.create({ graphId, metadata })) as Thread<ThreadValues>;
+}
+
+/**
+ * The checkpoint to fork from to replace message `messageId` and everything after it (an edit,
+ * or a regenerate of an answer): the parent of the oldest checkpoint on the thread's current
+ * branch that holds the message. Follows the branch from the newest checkpoint, reading the
+ * history `pageSize` checkpoints per request, newest first, until it has passed the message's
+ * first checkpoint. `undefined` when the message is not on the branch.
+ */
+export async function findForkPoint(
+	client: Client,
+	threadId: string,
+	messageId: string,
+	pageSize = 20
+): Promise<string | undefined> {
+	const byId = new Map<string, ThreadState<ThreadValues>>();
+	let page: ThreadState<ThreadValues>[] = [];
+	const readPage = async () => {
+		const last = page.at(-1)?.checkpoint.checkpoint_id;
+		page = await client.threads.getHistory<ThreadValues>(threadId, {
+			limit: pageSize,
+			before: last === undefined ? undefined : { configurable: { checkpoint_id: last } }
+		});
+		for (const state of page) byId.set(state.checkpoint.checkpoint_id!, state);
+	};
+	const holds = (
+		state: ThreadState<ThreadValues> | undefined
+	): state is ThreadState<ThreadValues> =>
+		state?.values?.messages?.some((message) => message.id === messageId) ?? false;
+
+	await readPage();
+	let state: ThreadState<ThreadValues> | undefined = page[0];
+	let forkFrom: string | undefined;
+	while (holds(state)) {
+		forkFrom = state.parent_checkpoint?.checkpoint_id ?? undefined;
+		if (forkFrom === undefined) return undefined;
+		// A parent is older than its child, so it is on a later page when not read yet.
+		while (!byId.has(forkFrom) && page.length === pageSize) await readPage();
+		state = byId.get(forkFrom);
+	}
+	// `state` is now the newest checkpoint on the branch without the message, if there is one.
+	return state && forkFrom;
 }
 
 export async function getOrCreateAssistant(

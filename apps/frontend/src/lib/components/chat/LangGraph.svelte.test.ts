@@ -191,3 +191,52 @@ describe('<LangGraph> titles prop', () => {
 		await waitFor(() => expect(getCtx()?.titles).toBe(false));
 	});
 });
+
+describe('<LangGraph> graph and threadList props', () => {
+	test('graph reaches the context', async () => {
+		const { getCtx } = renderProbe({ graph: 'coach' });
+		await waitFor(() => expect(getCtx()?.graph).toBe('coach'));
+	});
+
+	test('threadList={false} leaves the list idle and empty, and titles on', async () => {
+		const { getCtx } = renderProbe({
+			url: 'http://localhost:8000',
+			token: 'tok',
+			threadList: false
+		});
+		await waitFor(() => expect(getCtx()?.client).toBeDefined());
+		expect(getCtx()?.titles).toBe(true);
+		expect(getCtx()?.threadList.loading).toBe(false);
+		expect(getCtx()?.threadList.threads).toEqual([]);
+	});
+});
+
+describe('<LangGraph> onRequest prop', () => {
+	afterEach(() => vi.unstubAllGlobals());
+
+	test('runs on SDK requests with the bearer set, and a new hook keeps the client', async () => {
+		vi.stubGlobal(
+			'fetch',
+			vi.fn(async () => new Response('[]', { headers: { 'Content-Type': 'application/json' } }))
+		);
+		const seen: string[] = [];
+		// The owned thread list fetches too; only the assistants searches below are counted.
+		const hook = (name: string) => (url: URL, init: RequestInit) => {
+			if (url.pathname.endsWith('/assistants/search'))
+				seen.push(`${name} ${new Headers(init.headers).get('Authorization')}`);
+			return init;
+		};
+		const base = { url: 'http://localhost:8000', token: 'tok-a', assistantId: 'assistant-1' };
+		const { rerender, getCtx } = renderProbe({ ...base, onRequest: hook('first') });
+		await tick();
+		const first = getCtx()?.client;
+		await first?.assistants.search({ limit: 1 });
+
+		await rerender({ ...base, onRequest: hook('second') });
+		await tick();
+		await getCtx()?.client?.assistants.search({ limit: 1 });
+
+		expect(getCtx()?.client).toBe(first);
+		expect(seen).toEqual(['first Bearer tok-a', 'second Bearer tok-a']);
+	});
+});

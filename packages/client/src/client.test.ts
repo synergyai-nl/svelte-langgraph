@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { createClient } from './client';
+import { createClient, createThread, findForkPoint, getOrCreateThread } from './client';
 
 afterEach(() => vi.unstubAllGlobals());
 
@@ -247,15 +247,16 @@ describe('function token', () => {
 		});
 
 		it('lets a caller abort an SDK request, which the SDK hands to onRequest', async () => {
+			const onRequest = vi.fn((_url: URL, init: RequestInit) => init);
 			const controller = new AbortController();
-			const request = createClient('https://backend.test/api/', pending).threads.search({
-				limit: 1,
-				signal: controller.signal
-			});
+			const request = createClient('https://backend.test/api/', pending, undefined, {
+				onRequest
+			}).threads.search({ limit: 1, signal: controller.signal });
 			controller.abort(new Error('stopped'));
 
 			await expect(request).rejects.toThrow('stopped');
 			expect(fetchMock).not.toHaveBeenCalled();
+			expect(onRequest).not.toHaveBeenCalled();
 		});
 
 		it('does not cancel the token request for other callers', async () => {
@@ -272,5 +273,196 @@ describe('function token', () => {
 			await patient;
 			expect(authorization(fetchMock.mock.calls[0][1])).toBe('Bearer late');
 		});
+	});
+});
+
+describe('onRequest hook', () => {
+	const ok = () =>
+		new Response(JSON.stringify([]), { headers: { 'Content-Type': 'application/json' } });
+	const header = (init: RequestInit, name: string) => new Headers(init.headers).get(name);
+	let fetchMock: ReturnType<typeof vi.fn>;
+	beforeEach(() => vi.stubGlobal('fetch', (fetchMock = vi.fn(async () => ok()))));
+
+	it.each([
+		['a string token', 'tok', 'Bearer tok'],
+		['a function token', async () => 'fn-tok', 'Bearer fn-tok']
+	])('runs after the bearer is set, with %s', async (_, token, bearer) => {
+		const onRequest = vi.fn((_url: URL, init: RequestInit) => init);
+		const client = createClient(
+			'https://backend.test/api/',
+			token,
+			{ 'X-Org': 'acme' },
+			{
+				onRequest
+			}
+		);
+
+		await client.threads.search({ limit: 1 });
+
+		const [url, init] = onRequest.mock.calls[0];
+		expect(url.href).toBe('https://backend.test/api/threads/search');
+		expect(header(init, 'Authorization')).toBe(bearer);
+		expect(header(init, 'X-Org')).toBe('acme');
+	});
+
+	it('sends the RequestInit it returns', async () => {
+		const client = createClient('https://backend.test/api/', 'tok', undefined, {
+			onRequest: (_url, init) => ({ ...init, body: JSON.stringify({ limit: 2 }) })
+		});
+
+		await client.threads.search({ limit: 1 });
+
+		expect(fetchMock.mock.calls[0][1].body).toBe(JSON.stringify({ limit: 2 }));
+		expect(header(fetchMock.mock.calls[0][1], 'Authorization')).toBe('Bearer tok');
+	});
+
+	it('fails the request with the error the hook throws', async () => {
+		const client = createClient('https://backend.test/api/', 'tok', undefined, {
+			onRequest: () => {
+				throw new Error('refused by hook');
+			}
+		});
+
+		await expect(client.threads.search({ limit: 1 })).rejects.toThrow('refused by hook');
+		expect(fetchMock).not.toHaveBeenCalled();
+	});
+
+	it('does not run on the title and feedback routes', async () => {
+		fetchMock.mockResolvedValue(new Response(JSON.stringify({ title: null })));
+		const onRequest = vi.fn((_url: URL, init: RequestInit) => init);
+		const client = createClient('https://backend.test/api/', 'tok', undefined, { onRequest });
+
+		await client.generateTitle(messages, new AbortController().signal);
+		await client.submitFeedback('thread-1', 'ai-1', 'up');
+
+		expect(fetchMock).toHaveBeenCalledTimes(2);
+		expect(onRequest).not.toHaveBeenCalled();
+	});
+});
+
+describe('thread helpers', () => {
+	const thread = { thread_id: 'a-given-id', metadata: {} };
+	const json = (body: unknown, status = 200) =>
+		new Response(JSON.stringify(body), { status, headers: { 'Content-Type': 'application/json' } });
+	const sent = (call: unknown[]) => {
+		const [url, init] = call as [string, RequestInit];
+		return { url, method: init.method, body: JSON.parse(String(init.body)) };
+	};
+	let fetchMock: ReturnType<typeof vi.fn>;
+	beforeEach(() => vi.stubGlobal('fetch', (fetchMock = vi.fn(async () => json(thread)))));
+	const client = () => createClient('https://backend.test/api/', 'test-token');
+
+	it('tags a new thread with the graph, over the same key in the metadata', async () => {
+		await createThread(client(), 'coach', { topic: 'trip', graph_id: 'other' });
+
+		expect(sent(fetchMock.mock.calls[0]).body.metadata).toEqual({
+			topic: 'trip',
+			graph_id: 'coach'
+		});
+	});
+
+	it('creates a given thread if it is missing, in one request and without a search', async () => {
+		expect(
+			await getOrCreateThread(client(), 'coach', {
+				threadId: 'a-given-id',
+				metadata: { topic: 'trip' }
+			})
+		).toEqual(thread);
+
+		expect(fetchMock.mock.calls.map(sent)).toEqual([
+			{
+				url: 'https://backend.test/api/threads',
+				method: 'POST',
+				body: {
+					thread_id: 'a-given-id',
+					if_exists: 'do_nothing',
+					metadata: { topic: 'trip', graph_id: 'coach' }
+				}
+			}
+		]);
+	});
+
+	it('sends an empty thread id to the server instead of reusing a thread', async () => {
+		await getOrCreateThread(client(), 'coach', { threadId: '' });
+
+		expect(fetchMock.mock.calls.map(sent)).toMatchObject([
+			{ url: 'https://backend.test/api/threads', body: { thread_id: '', if_exists: 'do_nothing' } }
+		]);
+	});
+
+	it('reuses an idle thread with the same graph and metadata', async () => {
+		fetchMock.mockResolvedValueOnce(json([thread]));
+
+		await getOrCreateThread(client(), 'coach', { metadata: { topic: 'trip' } });
+
+		expect(fetchMock.mock.calls.map(sent)).toMatchObject([
+			{
+				url: 'https://backend.test/api/threads/search',
+				body: { metadata: { topic: 'trip', graph_id: 'coach' }, status: 'idle', limit: 1 }
+			}
+		]);
+	});
+
+	it("passes the server's error to the caller unchanged", async () => {
+		fetchMock.mockResolvedValue(json({ detail: 'exists' }, 409));
+
+		await expect(
+			getOrCreateThread(client(), 'coach', { threadId: 'someone-elses-id' })
+		).rejects.toMatchObject({ status: 409 });
+		expect(fetchMock).toHaveBeenCalledTimes(1);
+	});
+});
+
+describe('findForkPoint', () => {
+	/** A checkpoint `id` after `parent` that holds the messages `ids`. */
+	const checkpoint = (id: string, parent: string | null, ids: string[]) => ({
+		checkpoint: { checkpoint_id: id },
+		parent_checkpoint: parent && { checkpoint_id: parent },
+		values: { messages: ids.map((messageId) => ({ id: messageId })) }
+	});
+	/** Serves `history` newest first, `limit` per request, after the `before` checkpoint. */
+	let fetchMock: ReturnType<typeof vi.fn>;
+	const forkPoint = async (
+		history: Array<ReturnType<typeof checkpoint>>,
+		messageId: string,
+		pageSize?: number
+	) => {
+		fetchMock = vi.fn(async (_url: string, init: RequestInit) => {
+			const { limit, before } = JSON.parse(String(init.body));
+			const after = (s: ReturnType<typeof checkpoint>) =>
+				s.checkpoint.checkpoint_id === before?.configurable.checkpoint_id;
+			const start = before ? history.findIndex(after) + 1 : 0;
+			return new Response(JSON.stringify(history.slice(start, start + limit)));
+		});
+		vi.stubGlobal('fetch', fetchMock);
+		return findForkPoint(createClient('https://backend.test/api/'), 't1', messageId, pageSize);
+	};
+	// Newest first: an edit of `h1` forked at `c1` into `c4`…`c5`, so `c2`…`c3` are another branch.
+	const history = [
+		checkpoint('c5', 'c4', ['h1b', 'a1b']),
+		checkpoint('c4', 'c1', ['h1b']),
+		checkpoint('c3', 'c2', ['h1', 'a1']),
+		checkpoint('c2', 'c1', ['h1']),
+		checkpoint('c1', null, [])
+	];
+
+	it('is the parent of the oldest checkpoint on the branch that holds the message', async () => {
+		expect(await forkPoint(history, 'h1b')).toBe('c1');
+		expect(await forkPoint(history, 'a1b')).toBe('c4');
+	});
+
+	it('is undefined for a message on another branch', async () => {
+		expect(await forkPoint(history, 'h1')).toBeUndefined();
+	});
+
+	it('reads further pages until it has passed the message, and no more', async () => {
+		expect(await forkPoint(history, 'h1b', 2)).toBe('c1');
+		expect(fetchMock).toHaveBeenCalledTimes(3);
+		expect(await forkPoint(history, 'a1b', 2)).toBe('c4');
+		expect(fetchMock).toHaveBeenCalledTimes(1);
+	});
+
+	it("is undefined for a message in the thread's first checkpoint", async () => {
+		expect(await forkPoint([checkpoint('c1', null, ['h0'])], 'h0')).toBeUndefined();
 	});
 });

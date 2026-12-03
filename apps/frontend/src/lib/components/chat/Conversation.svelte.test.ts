@@ -21,17 +21,30 @@ import * as m from '#lib/paraglide/messages.js';
 // Mock useStream — this is the key dependency
 vi.mock('@langchain/svelte', async () => {
 	const mod = await import('../__tests__/mockUseStream.svelte');
-	return { useStream: vi.fn(() => mod.mockStream) };
+	return { useStream: vi.fn(() => mod.mockStream), ...mod.mockSelectors };
 });
 
 // `threads` backs the titler's metadata reads and writes; `submitFeedback` backs ratings.
 const submitFeedbackMock = vi.fn();
 const threadsGetMock: Mock = vi.fn();
 const threadsUpdateMock: Mock = vi.fn();
+const threadsGetHistoryMock: Mock = vi.fn();
+
+/** Thread history where the message `id` first shows in checkpoint `c2`, after `c1`. */
+function historyWith(id: string) {
+	threadsGetHistoryMock.mockResolvedValue([
+		{
+			checkpoint: { checkpoint_id: 'c2' },
+			parent_checkpoint: { checkpoint_id: 'c1' },
+			values: { messages: [{ id }] }
+		},
+		{ checkpoint: { checkpoint_id: 'c1' }, parent_checkpoint: null, values: { messages: [] } }
+	]);
+}
 
 function renderConversation(overrides: Record<string, unknown> = {}) {
 	const client = makeMockClient({
-		threads: { get: threadsGetMock, update: threadsUpdateMock },
+		threads: { get: threadsGetMock, update: threadsUpdateMock, getHistory: threadsGetHistoryMock },
 		submitFeedback: submitFeedbackMock
 	});
 	const ctx = makeContext({ client, assistantId: 'assistant-1' });
@@ -40,10 +53,23 @@ function renderConversation(overrides: Record<string, unknown> = {}) {
 	});
 }
 
+/** Render with the `children` or `empty` snippet and hand back the api it receives. */
+function renderForApi(slot: 'children' | 'empty' = 'children') {
+	let api: ConversationApi | undefined;
+	const snippet = createRawSnippet<[ConversationApi]>((getApi) => {
+		api = getApi();
+		return { render: () => '<div data-testid="api-probe"></div>' };
+	});
+	const result = renderConversation({ [slot]: snippet });
+	if (!api) throw new Error('the snippet did not render');
+	return { api, unmount: result.unmount };
+}
+
 beforeEach(() => {
 	mockModule.resetMock();
 	threadsGetMock.mockReset().mockResolvedValue({ metadata: {} });
 	threadsUpdateMock.mockReset().mockResolvedValue({});
+	threadsGetHistoryMock.mockReset().mockResolvedValue([]);
 	submitFeedbackMock.mockReset().mockResolvedValue(undefined);
 });
 
@@ -98,6 +124,24 @@ describe('Conversation', () => {
 			await waitFor(() => {
 				expect(screen.getByText('Hi there!')).toBeInTheDocument();
 			});
+		});
+	});
+
+	describe('when a tool message follows an AI message with tool calls', () => {
+		test('its payload is the args of the call, also when they sit in a tool_use block', async () => {
+			mockModule.setMessages([
+				{
+					type: 'ai',
+					id: 'ai-1',
+					content: [{ type: 'tool_use', id: 'call-1', name: 'search', input: { q: 'cats' } }],
+					tool_calls: []
+				},
+				{ type: 'tool', id: 'tool-1', tool_call_id: 'call-1', name: 'search', content: 'done' }
+			]);
+			renderConversation();
+
+			await userEvent.setup().click(await screen.findByRole('button', { name: /search/ }));
+			expect(await screen.findByText(/"q": "cats"/)).toBeInTheDocument();
 		});
 	});
 
@@ -165,23 +209,30 @@ describe('Conversation', () => {
 			await user.type(screen.getByPlaceholderText('Ask your agent…'), 'Hello');
 			await user.keyboard('{Enter}');
 
-			await waitFor(() => expect(screen.getByRole('textbox')).toBeDisabled());
-
-			await user.click(within(document.getElementById('input_form')!).getByRole('button'));
+			await user.click(await screen.findByRole('button', { name: 'Stop generating' }));
 
 			await waitFor(() => {
 				expect(screen.queryByRole('alert')).not.toBeInTheDocument();
-				expect(screen.getByRole('textbox')).not.toBeDisabled();
+				expect(screen.getByRole('button', { name: 'Send message' })).toBeInTheDocument();
 			});
 		});
 
-		test('partial messages are preserved after stopping', async () => {
-			const user = userEvent.setup();
+		/** A run that streams `Partial response` (unfinished) after the user's `Hello`. */
+		function streamPartialReply() {
 			mockModule.mockStreamCallbacks.submit = vi.fn(() => {
-				mockModule.setMessages([{ type: 'ai', content: 'Partial response', id: 'ai-1' }]);
+				mockModule.setMessages([
+					{ type: 'human', content: 'Hello', id: 'user-1' },
+					{ type: 'ai', content: 'Partial response', id: 'ai-1' }
+				]);
+				mockModule.setUnfinished('ai-1');
 				mockModule.setIsLoading(true);
 			});
 			mockModule.mockStreamCallbacks.stop = vi.fn(() => mockModule.setIsLoading(false));
+		}
+
+		test('the partial reply stays, labelled Stopped, with no rating or Regenerate', async () => {
+			const user = userEvent.setup();
+			streamPartialReply();
 
 			renderConversation();
 			await user.type(screen.getByPlaceholderText('Ask your agent…'), 'Hello');
@@ -191,25 +242,128 @@ describe('Conversation', () => {
 
 			await user.click(within(document.getElementById('input_form')!).getByRole('button'));
 
-			await waitFor(() => {
-				expect(screen.getByText('Partial response')).toBeInTheDocument();
-			});
+			await waitFor(() => expect(screen.getByRole('textbox')).not.toBeDisabled());
+			// The stream dropped it: what shows is the copy kept at Stop.
+			expect(mockModule.mockStream.messages.map((m) => m.id)).toEqual(['user-1']);
+			const reply = screen.getByText('Partial response').closest('[role="group"]') as HTMLElement;
+			expect(within(reply).getByTestId('message-stopped')).toHaveTextContent(
+				m.slg_chat_reply_stopped()
+			);
+			await user.hover(reply);
+			expect(within(reply).queryByTitle(/good response/i)).not.toBeInTheDocument();
+			expect(within(reply).queryByTitle(/regenerate/i)).not.toBeInTheDocument();
 		});
 
-		test('input is re-enabled after stopping', async () => {
+		test('the stopped reply is marked stopped and not rateable', () => {
+			streamPartialReply();
+			const { api } = renderForApi();
+
+			api.submit('Hello');
+			api.stop();
+
+			expect(api.messages).toEqual([
+				expect.objectContaining({ type: 'user', id: 'user-1' }),
+				expect.objectContaining({ type: 'ai', id: 'ai-1', text: 'Partial response', stopped: true })
+			]);
+			expect(api.messages[1]).not.toHaveProperty('rateable', true);
+		});
+
+		test('the next send clears the stopped reply, and waits for its own answer', () => {
+			streamPartialReply();
+			const { api } = renderForApi();
+			api.submit('Hello');
+			api.stop();
+			expect(api.messages.map((m) => m.id)).toEqual(['user-1', 'ai-1']);
+
+			const asked = [
+				{ type: 'human', content: 'Hello', id: 'user-1' },
+				{ type: 'human', content: 'Again', id: 'user-2' }
+			];
+			mockModule.mockStreamCallbacks.submit = vi.fn(() => {
+				mockModule.setMessages(asked);
+				mockModule.setIsLoading(true);
+			});
+			api.submit('Again');
+
+			expect(api.messages.map((m) => m.id)).toEqual(['user-1', 'user-2']);
+			expect(api.finalAnswerStarted).toBe(false);
+			// Counted with the stopped reply, the new answer would not be the first one past it.
+			mockModule.setMessages([...asked, { type: 'ai', content: 'New answer', id: 'ai-2' }]);
+			expect(api.finalAnswerStarted).toBe(true);
+		});
+
+		test('a reply that finished before Stop shows once, and is not marked stopped', () => {
+			mockModule.mockStreamCallbacks.submit = vi.fn(() => {
+				mockModule.setMessages([
+					{ type: 'human', content: 'Weather?', id: 'user-1' },
+					{
+						type: 'ai',
+						content: 'Let me check.',
+						id: 'ai-1',
+						tool_calls: [{ id: 'call-1', name: 'get_weather', args: { city: 'Delft' } }]
+					},
+					{
+						type: 'tool',
+						content: 'Sunny',
+						id: 'tool-1',
+						tool_call_id: 'call-1',
+						name: 'get_weather'
+					},
+					{ type: 'ai', content: 'It is sun', id: 'ai-2' }
+				]);
+				mockModule.setUnfinished('ai-2');
+				mockModule.setIsLoading(true);
+			});
+			mockModule.mockStreamCallbacks.stop = vi.fn(() => mockModule.setIsLoading(false));
+			const { api } = renderForApi();
+
+			api.submit('Weather?');
+			api.stop();
+
+			expect(api.messages.map((m) => [m.id, m.type === 'ai' && m.stopped === true])).toEqual([
+				['user-1', false],
+				['ai-1', false],
+				['call-1', false],
+				['ai-2', true]
+			]);
+		});
+
+		test('a remount forgets the stopped reply', () => {
+			streamPartialReply();
+			const first = renderForApi();
+			first.api.submit('Hello');
+			first.api.stop();
+			expect(first.api.messages.map((m) => m.id)).toEqual(['user-1', 'ai-1']);
+			first.unmount();
+
+			const { api } = renderForApi();
+			expect(api.messages.map((m) => m.id)).toEqual(['user-1']);
+		});
+
+		test('a draft typed during the run is kept after stopping', async () => {
 			const user = userEvent.setup();
-			mockModule.mockStreamCallbacks.submit = vi.fn(() => mockModule.setIsLoading(true));
+			// The echo arrived (`sent`): the message is the server's, so nothing is put back.
+			mockModule.mockStreamCallbacks.submit = vi.fn((input) => {
+				const { id } = (input as SubmitInput).messages[0];
+				mockModule.setMessages([{ type: 'human', content: 'Hello', id }]);
+				mockModule.setMetadata(id, { optimisticStatus: 'sent' });
+				mockModule.setIsLoading(true);
+			});
 			mockModule.mockStreamCallbacks.stop = vi.fn(() => mockModule.setIsLoading(false));
 
 			renderConversation();
-			await user.type(screen.getByPlaceholderText('Ask your agent…'), 'Hello');
-			await user.keyboard('{Enter}');
+			const textbox = screen.getByPlaceholderText('Ask your agent…');
+			await user.type(textbox, 'Hello{Enter}');
+			const stop = await screen.findByRole('button', { name: 'Stop generating' });
+			await user.type(textbox, 'Next{Enter}');
 
-			await waitFor(() => expect(screen.getByRole('textbox')).toBeDisabled());
+			await user.click(stop);
 
-			await user.click(within(document.getElementById('input_form')!).getByRole('button'));
-
-			await waitFor(() => expect(screen.getByRole('textbox')).not.toBeDisabled());
+			await screen.findByRole('button', { name: 'Send message' });
+			expect(mockModule.mockStreamCallbacks.submit).toHaveBeenCalledOnce();
+			expect(document.querySelector('[data-message-type="user"]')).toHaveTextContent('Hello');
+			expect(textbox).toHaveValue('Next');
+			expect(textbox).toHaveFocus();
 		});
 	});
 
@@ -262,14 +416,11 @@ describe('Conversation', () => {
 			expect(screen.getByText('Original message')).toBeInTheDocument();
 		});
 
-		test('submits edited message with parent checkpoint on Enter', async () => {
+		test('submits the edited message, forked from the parent checkpoint, on Enter', async () => {
 			const user = userEvent.setup();
 			const mockSubmit = vi.fn();
-			const mockGetMetadata = vi.fn().mockReturnValue({
-				firstSeenState: { parent_checkpoint: { id: 'checkpoint-1' } }
-			});
 			mockModule.mockStreamCallbacks.submit = mockSubmit;
-			mockModule.mockStreamCallbacks.getMessagesMetadata = mockGetMetadata;
+			historyWith('user-1');
 			mockModule.setMessages([{ type: 'human', content: 'Original message', id: 'user-1' }]);
 
 			renderConversation();
@@ -283,22 +434,26 @@ describe('Conversation', () => {
 			await user.type(textarea, 'Edited message');
 			await user.keyboard('{Enter}');
 
-			expect(mockSubmit).toHaveBeenCalledWith(
-				{ messages: [{ type: 'human', content: 'Edited message' }] },
-				{ checkpoint: { id: 'checkpoint-1' } }
+			await waitFor(() =>
+				expect(mockSubmit).toHaveBeenCalledWith(
+					{ messages: [{ type: 'human', content: 'Edited message', id: expect.any(String) }] },
+					{ forkFrom: 'c1' }
+				)
 			);
+			expect(threadsGetHistoryMock).toHaveBeenCalledExactlyOnceWith('test-123', {
+				limit: 20,
+				before: undefined
+			});
+			expect(screen.queryByDisplayValue('Edited message')).not.toBeInTheDocument();
 		});
 	});
 
 	describe('when an AI message is regenerated', () => {
-		test('submits with undefined input and the parent checkpoint', async () => {
+		test('submits with undefined input, forked from the parent checkpoint', async () => {
 			const user = userEvent.setup();
 			const mockSubmit = vi.fn();
-			const mockGetMetadata = vi.fn().mockReturnValue({
-				firstSeenState: { parent_checkpoint: { id: 'checkpoint-ai-1' } }
-			});
 			mockModule.mockStreamCallbacks.submit = mockSubmit;
-			mockModule.mockStreamCallbacks.getMessagesMetadata = mockGetMetadata;
+			historyWith('ai-1');
 			mockModule.setMessages([{ type: 'ai', content: 'AI response', id: 'ai-1' }]);
 
 			renderConversation();
@@ -308,14 +463,87 @@ describe('Conversation', () => {
 
 			await user.click(await screen.findByTitle(/regenerate/i));
 
-			expect(mockSubmit).toHaveBeenCalledWith(undefined, {
-				checkpoint: { id: 'checkpoint-ai-1' }
+			await waitFor(() => expect(mockSubmit).toHaveBeenCalledWith(undefined, { forkFrom: 'c1' }));
+		});
+	});
+
+	describe('when no checkpoint to fork from is found', () => {
+		async function startEdit() {
+			const user = userEvent.setup();
+			mockModule.setMessages([{ type: 'human', content: 'Original message', id: 'user-1' }]);
+			renderConversation();
+			await user.hover(await screen.findByText('Original message'));
+			await user.click(await screen.findByTitle(/edit/i));
+			const textarea = screen.getByDisplayValue('Original message');
+			await user.clear(textarea);
+			await user.type(textarea, 'Edited message');
+			await user.keyboard('{Enter}');
+		}
+
+		test('a failed history read on edit shows the error and keeps the editor', async () => {
+			const submit = vi.fn();
+			mockModule.mockStreamCallbacks.submit = submit;
+			threadsGetHistoryMock.mockRejectedValue(new Error('HTTP 500'));
+			await startEdit();
+
+			expect(await screen.findByTestId('chat-error')).toHaveTextContent(m.slg_error_generic());
+			expect(screen.getByDisplayValue('Edited message')).toBeInTheDocument();
+			expect(submit).not.toHaveBeenCalled();
+		});
+
+		test('a message not on the branch shows the error and keeps the editor', async () => {
+			const submit = vi.fn();
+			mockModule.mockStreamCallbacks.submit = submit;
+			historyWith('another-message');
+			await startEdit();
+
+			expect(await screen.findByTestId('chat-error')).toHaveTextContent(m.slg_error_generic());
+			expect(screen.getByDisplayValue('Edited message')).toBeInTheDocument();
+			expect(submit).not.toHaveBeenCalled();
+		});
+
+		test('a failed history read on regenerate shows the error and starts nothing', async () => {
+			const user = userEvent.setup();
+			const submit = vi.fn();
+			mockModule.mockStreamCallbacks.submit = submit;
+			threadsGetHistoryMock.mockRejectedValue(new Error('HTTP 500'));
+			mockModule.setMessages([{ type: 'ai', content: 'AI response', id: 'ai-1' }]);
+			renderConversation();
+
+			await user.hover(await screen.findByText('AI response'));
+			await user.click(await screen.findByTitle(/regenerate/i));
+
+			expect(await screen.findByTestId('chat-error')).toHaveTextContent(m.slg_error_generic());
+			expect(submit).not.toHaveBeenCalled();
+		});
+	});
+
+	describe('when the server stamps an answer with its run', () => {
+		test('the answer becomes rateable from the server values', async () => {
+			const user = userEvent.setup();
+			// The stream keeps showing its streamed copy, without the stamp.
+			mockModule.setMessages([
+				{ type: 'human', content: 'Hello', id: 'user-1' },
+				{ type: 'ai', content: 'AI response', id: 'ai-1' }
+			]);
+			renderConversation();
+			const aiMessage = await screen.findByText('AI response');
+			await user.hover(aiMessage);
+			const group = aiMessage.closest('[role="group"]') as HTMLElement;
+			expect(await within(group).findByTitle(/good response/i)).toBeDisabled();
+
+			mockModule.emitValues({
+				messages: [
+					{ type: 'ai', content: 'AI response', id: 'ai-1', response_metadata: { run_id: 'run-1' } }
+				]
 			});
+
+			await waitFor(() => expect(within(group).getByTitle(/good response/i)).toBeEnabled());
 		});
 	});
 
 	describe('when stream errors before any messages arrive', () => {
-		test('shows the error', async () => {
+		test('shows the error, without a Retry: there is nothing to repeat', async () => {
 			mockModule.setError(new Error('Connection failed'));
 
 			renderConversation();
@@ -323,19 +551,32 @@ describe('Conversation', () => {
 			await waitFor(() => {
 				expect(screen.getByTestId('chat-error')).toHaveTextContent(m.slg_error_generic());
 			});
+			expect(screen.queryByRole('button', { name: m.slg_chat_error_retry() })).toBeNull();
 		});
 	});
 
-	describe('when a send is refused before the run starts', () => {
-		// Like the real stream: `submit` resolves once the run settles, with the error in
-		// `stream.error` and no new human message in the thread.
+	type SubmitInput = { messages: Array<{ id: string }> };
+
+	/**
+	 * Like the real stream: the sent message shows at once, and `submit` resolves once the run
+	 * settles, with the error in `stream.error` and the message marked `status`: `failed` when
+	 * the server never stored it, `sent` when it did.
+	 */
+	function failSubmit(error: Error, status: 'failed' | 'sent') {
+		mockModule.mockStreamCallbacks.submit = vi.fn(async (input) => {
+			const { id } = (input as SubmitInput).messages[0];
+			mockModule.setMessages([{ type: 'human', content: 'Hello', id }]);
+			mockModule.setMetadata(id, { optimisticStatus: status });
+			mockModule.setError(error);
+		});
+	}
+
+	describe('when the server never stores a sent message', () => {
 		function refuseSubmit() {
-			mockModule.mockStreamCallbacks.submit = vi.fn(async () => {
-				mockModule.setError(new Error('HTTP 401 {"detail":"Unauthorized"}'));
-			});
+			failSubmit(new Error('HTTP 401 {"detail":"Unauthorized"}'), 'failed');
 		}
 
-		test('puts the text back in the composer', async () => {
+		test('puts the text back in the composer and drops the message from the list', async () => {
 			const user = userEvent.setup();
 			refuseSubmit();
 			renderConversation();
@@ -346,14 +587,37 @@ describe('Conversation', () => {
 
 			await waitFor(() => expect(textbox).toHaveValue('Hello'));
 			expect(screen.getByTestId('chat-error')).toHaveTextContent(m.slg_error_generic());
+			expect(document.querySelector('[data-message-type="user"]')).toBeNull();
 		});
 
-		test('keeps the composer empty when the human message reached the thread', async () => {
+		test('an echo that arrives after the failure shows the message and empties the composer', async () => {
 			const user = userEvent.setup();
-			mockModule.mockStreamCallbacks.submit = vi.fn(async () => {
-				mockModule.setMessages([{ type: 'human', content: 'Hello', id: 'user-1' }]);
-				mockModule.setError(new Error('Generation failed'));
+			let sentId = '';
+			mockModule.mockStreamCallbacks.submit = vi.fn(async (input) => {
+				sentId = (input as SubmitInput).messages[0].id;
+				mockModule.setMessages([{ type: 'human', content: 'Hello', id: sentId }]);
+				mockModule.setMetadata(sentId, { optimisticStatus: 'failed' });
+				mockModule.setError(new Error('Boom'));
 			});
+			renderConversation();
+
+			const textbox = screen.getByPlaceholderText('Ask your agent…');
+			await user.type(textbox, 'Hello');
+			await user.keyboard('{Enter}');
+			await waitFor(() => expect(textbox).toHaveValue('Hello'));
+			expect(document.querySelector('[data-message-type="user"]')).toBeNull();
+
+			// The status stays `failed`; the server's values carry the message after all.
+			mockModule.emitValues({ messages: [{ type: 'human', content: 'Hello', id: sentId }] });
+
+			await waitFor(() => expect(textbox).toHaveValue(''));
+			expect(document.querySelector('[data-message-type="user"]')).toHaveTextContent('Hello');
+			expect(screen.getByTestId('chat-error')).toBeInTheDocument();
+		});
+
+		test('keeps the message and an empty composer when the server stored it', async () => {
+			const user = userEvent.setup();
+			failSubmit(new Error('Generation failed'), 'sent');
 			renderConversation();
 
 			const textbox = screen.getByPlaceholderText('Ask your agent…');
@@ -362,6 +626,114 @@ describe('Conversation', () => {
 
 			await screen.findByTestId('chat-error');
 			expect(textbox).toHaveValue('');
+			expect(document.querySelector('[data-message-type="user"]')).toHaveTextContent('Hello');
+		});
+
+		test('stopping a send the server already echoed keeps the message and puts nothing back', async () => {
+			const user = userEvent.setup();
+			// The echo arrived (`sent`), then Stop ends the run without an error.
+			let settle!: () => void;
+			mockModule.mockStreamCallbacks.submit = vi.fn((input) => {
+				const { id } = (input as SubmitInput).messages[0];
+				mockModule.setMessages([{ type: 'human', content: 'Hello', id }]);
+				mockModule.setMetadata(id, { optimisticStatus: 'sent' });
+				mockModule.setIsLoading(true);
+				return new Promise<void>((resolve) => (settle = resolve));
+			});
+			const stop = vi.fn(() => {
+				mockModule.setIsLoading(false);
+				settle();
+			});
+			mockModule.mockStreamCallbacks.stop = stop;
+			renderConversation();
+
+			const textbox = screen.getByPlaceholderText('Ask your agent…');
+			await user.type(textbox, 'Hello');
+			await user.keyboard('{Enter}');
+			await user.click(await screen.findByRole('button', { name: 'Stop generating' }));
+
+			expect(stop).toHaveBeenCalledOnce();
+			await screen.findByRole('button', { name: 'Send message' });
+			expect(document.querySelector('[data-message-type="user"]')).toHaveTextContent('Hello');
+			expect(textbox).toHaveValue('');
+			expect(screen.queryByTestId('chat-error')).not.toBeInTheDocument();
+		});
+
+		test('stopping a send before its echo puts the text back ahead of a draft, with no card', async () => {
+			const user = userEvent.setup();
+			// Stop ends the run before the echo: the stream marks the message `failed`, and reports
+			// no error (the SDK skips `onError` on abort).
+			let settle!: () => void;
+			let sentId = '';
+			mockModule.mockStreamCallbacks.submit = vi.fn((input) => {
+				sentId = (input as SubmitInput).messages[0].id;
+				mockModule.setMessages([{ type: 'human', content: 'Hello', id: sentId }]);
+				mockModule.setMetadata(sentId, { optimisticStatus: 'pending' });
+				mockModule.setIsLoading(true);
+				return new Promise<void>((resolve) => (settle = resolve));
+			});
+			mockModule.mockStreamCallbacks.stop = vi.fn(() => {
+				mockModule.setMetadata(sentId, { optimisticStatus: 'failed' });
+				mockModule.setIsLoading(false);
+				settle();
+			});
+			renderConversation();
+
+			const textbox = screen.getByPlaceholderText('Ask your agent…');
+			await user.type(textbox, 'Hello{Enter}');
+			const stop = await screen.findByRole('button', { name: 'Stop generating' });
+			await user.type(textbox, 'Next');
+			await user.click(stop);
+
+			await waitFor(() => expect(textbox).toHaveValue('Hello\n\nNext'));
+			expect(document.querySelector('[data-message-type="user"]')).toBeNull();
+			expect(screen.queryByTestId('chat-error')).not.toBeInTheDocument();
+		});
+
+		test('a submit that fails before its run starts shows the error and keeps the text', async () => {
+			const user = userEvent.setup();
+			// The stream rejects when setting up the thread fails, before the message shows.
+			mockModule.mockStreamCallbacks.submit = vi.fn(async () => {
+				throw new Error('Thread setup failed');
+			});
+			renderConversation();
+
+			const textbox = screen.getByPlaceholderText('Ask your agent…');
+			await user.type(textbox, 'Hello');
+			await user.keyboard('{Enter}');
+
+			expect(await screen.findByTestId('chat-error')).toHaveTextContent(m.slg_error_generic());
+			await waitFor(() => expect(textbox).toHaveValue('Hello'));
+		});
+
+		test('a refused edit drops the edited message and keeps the old branch', async () => {
+			const user = userEvent.setup();
+			historyWith('user-1');
+			const branch = [
+				{ type: 'human', content: 'Original message', id: 'user-1' },
+				{ type: 'ai', content: 'Original answer', id: 'ai-1' }
+			];
+			mockModule.setMessages(branch);
+			mockModule.mockStreamCallbacks.submit = vi.fn(async (input) => {
+				const { id } = (input as SubmitInput).messages[0];
+				mockModule.setMessages([...branch, { type: 'human', content: 'Edited', id }]);
+				mockModule.setMetadata(id, { optimisticStatus: 'failed' });
+				mockModule.setError(new Error('HTTP 401'));
+			});
+			renderConversation();
+
+			await user.hover(await screen.findByText('Original message'));
+			await user.click(await screen.findByTitle(/edit/i));
+			const textarea = screen.getByDisplayValue('Original message');
+			await user.clear(textarea);
+			await user.type(textarea, 'Edited');
+			await user.keyboard('{Enter}');
+
+			await screen.findByTestId('chat-error');
+			await waitFor(() => expect(screen.queryByText('Edited')).not.toBeInTheDocument());
+			expect(screen.getByText('Original message')).toBeInTheDocument();
+			expect(screen.getByText('Original answer')).toBeInTheDocument();
+			expect(screen.getByPlaceholderText('Ask your agent…')).toHaveValue('');
 		});
 
 		test('retry sends the restored text and clears the composer', async () => {
@@ -373,15 +745,18 @@ describe('Conversation', () => {
 			await user.type(textbox, 'Hello');
 			await user.keyboard('{Enter}');
 			await waitFor(() => expect(textbox).toHaveValue('Hello'));
+			const [first] = (mockModule.mockStreamCallbacks.submit as Mock).mock.calls[0];
 
+			// The stream marks a known id `pending` again; here its echo arrives.
 			const submit = vi.fn(async () => {
 				mockModule.setError(null);
-				mockModule.setMessages([{ type: 'human', content: 'Hello', id: 'user-1' }]);
+				mockModule.setMetadata((first as SubmitInput).messages[0].id, { optimisticStatus: 'sent' });
 			});
 			mockModule.mockStreamCallbacks.submit = submit;
 			await user.click(screen.getByRole('button', { name: m.slg_chat_error_retry() }));
 
-			expect(submit).toHaveBeenCalledWith({ messages: [{ type: 'human', content: 'Hello' }] });
+			// The same message id: a server that stored it after all replaces it.
+			expect(submit).toHaveBeenCalledWith(first, expect.anything());
 			await waitFor(() => expect(textbox).toHaveValue(''));
 		});
 	});
@@ -404,7 +779,7 @@ describe('Conversation', () => {
 
 			renderConversation();
 
-			// Submit a message — this sets last_user_message, which retryGenerationAfterError() requires.
+			// Submit a message: Retry repeats it.
 			await user.type(screen.getByPlaceholderText('Ask your agent…'), 'Hello');
 			await user.keyboard('{Enter}');
 
@@ -420,21 +795,338 @@ describe('Conversation', () => {
 		});
 	});
 
-	describe('submit without text', () => {
-		/** Render with the `children` or `empty` snippet and hand back the api it receives. */
-		function renderForApi(slot: 'children' | 'empty' = 'children') {
-			let api: ConversationApi | undefined;
-			const snippet = createRawSnippet<[ConversationApi]>((getApi) => {
-				api = getApi();
-				return { render: () => '<div data-testid="api-probe"></div>' };
+	describe('Retry repeats the last action', () => {
+		/** Fails every submit; a message sent is marked `failed` (no echo). */
+		function refuseAll() {
+			const submit = vi.fn(async (input?: SubmitInput) => {
+				const id = input?.messages[0]?.id;
+				if (id) mockModule.setMetadata(id, { optimisticStatus: 'failed' });
+				mockModule.setError(new Error('HTTP 401'));
 			});
-			const ctx = makeContext({ client: makeMockClient(), assistantId: 'assistant-1' });
-			render(LangGraphHost, {
-				props: { ctx, component: Conversation, threadId: 'test-123', [slot]: snippet }
-			});
-			if (!api) throw new Error('the snippet did not render');
-			return api;
+			mockModule.mockStreamCallbacks.submit = submit as (...args: unknown[]) => unknown;
+			return submit;
 		}
+
+		const sentIds = (submit: Mock) =>
+			submit.mock.calls.map(([input]) => (input as SubmitInput).messages[0].id);
+
+		test('a restored text the user changed is not sent; the error clears', async () => {
+			const submit = refuseAll();
+			const { api } = renderForApi('empty');
+			api.submit('Hello');
+			await waitFor(() => expect(api.input).toBe('Hello'));
+			api.setInput('Hello there');
+
+			api.retry!();
+
+			expect(api.error).toBeNull();
+			expect(submit).toHaveBeenCalledOnce();
+			expect(api.input).toBe('Hello there');
+		});
+
+		test('an echo after the user changed the restored text: Retry resends it, the draft stays', async () => {
+			const submit = refuseAll();
+			const { api } = renderForApi();
+			api.submit('Hello');
+			await waitFor(() => expect(api.input).toBe('Hello'));
+			api.setInput('Hello there');
+			mockModule.emitValues({
+				messages: [{ type: 'human', content: 'Hello', id: sentIds(submit)[0] }]
+			});
+
+			api.retry!();
+
+			expect(submit.mock.calls[1]).toEqual(submit.mock.calls[0]);
+			expect(api.input).toBe('Hello there');
+		});
+
+		test('an echo after Retry cleared the error brings the card back; Retry then resends', async () => {
+			const submit = refuseAll();
+			const { api } = renderForApi();
+			api.submit('Hello');
+			await waitFor(() => expect(api.input).toBe('Hello'));
+			api.setInput('Hello there');
+			api.retry!();
+			expect(api.error).toBeNull();
+
+			mockModule.emitValues({
+				messages: [{ type: 'human', content: 'Hello', id: sentIds(submit)[0] }]
+			});
+
+			await waitFor(() => expect(api.error).not.toBeNull());
+			expect(submit).toHaveBeenCalledOnce();
+			api.retry!();
+			expect(submit.mock.calls[1]).toEqual(submit.mock.calls[0]);
+			expect(api.input).toBe('Hello there');
+		});
+
+		/** From now on every submit is answered: a sent message is marked `sent` (echoed). */
+		function acceptAll() {
+			const submit = vi.fn(async (input?: SubmitInput) => {
+				const id = input?.messages[0]?.id;
+				if (id) mockModule.setMetadata(id, { optimisticStatus: 'sent' });
+			});
+			mockModule.mockStreamCallbacks.submit = submit as (...args: unknown[]) => unknown;
+			return submit;
+		}
+
+		test('a text put back ahead of a draft: Retry takes it out and resends it; the draft stays', async () => {
+			const refused = refuseAll();
+			const { api } = renderForApi();
+			api.submit('Hello');
+			api.setInput('Another draft');
+			await waitFor(() => expect(api.input).toBe('Hello\n\nAnother draft'));
+			const accepted = acceptAll();
+
+			api.retry!();
+
+			expect(accepted.mock.calls[0]).toEqual(refused.mock.calls[0]);
+			await waitFor(() => expect(api.error).toBeNull());
+			expect(api.input).toBe('Another draft');
+		});
+
+		test('a whitespace-only draft is replaced by the text; Retry resends it with its id', async () => {
+			const refused = refuseAll();
+			const { api } = renderForApi();
+			api.submit('Hello');
+			api.setInput(' \n');
+			await waitFor(() => expect(api.input).toBe('Hello'));
+			const accepted = acceptAll();
+
+			api.retry!();
+
+			expect(accepted.mock.calls[0]).toEqual(refused.mock.calls[0]);
+			expect(api.input).toBe('');
+		});
+
+		test('Send on the text put back ahead of a draft sends both as one new message', async () => {
+			const submit = refuseAll();
+			const { api } = renderForApi();
+			api.submit('Hello');
+			api.setInput('Next');
+			await waitFor(() => expect(api.input).toBe('Hello\n\nNext'));
+
+			api.submit(api.input);
+
+			expect(submit).toHaveBeenCalledTimes(2);
+			const [first, second] = submit.mock.calls.map(([input]) => input!.messages[0]);
+			expect(second).toMatchObject({ content: 'Hello\n\nNext' });
+			expect(second.id).not.toBe(first.id);
+		});
+
+		test('an echo after the text went back ahead of a draft takes the text out; the draft stays', async () => {
+			const submit = refuseAll();
+			const { api } = renderForApi();
+			api.submit('Hello');
+			api.setInput('Next');
+			await waitFor(() => expect(api.input).toBe('Hello\n\nNext'));
+
+			mockModule.emitValues({
+				messages: [{ type: 'human', content: 'Hello', id: sentIds(submit)[0] }]
+			});
+
+			await waitFor(() => expect(api.input).toBe('Next'));
+		});
+
+		const throwOnSubmit = () => {
+			const submit = vi.fn(async () => {
+				throw new Error('Thread setup failed');
+			});
+			mockModule.mockStreamCallbacks.submit = submit;
+			return submit;
+		};
+
+		test.each([
+			['marked failed', refuseAll],
+			['refused before it showed', throwOnSubmit]
+		])('Send on the unchanged restored text reuses the id (%s)', async (_, refuse) => {
+			const submit = refuse() as Mock;
+			const { api } = renderForApi();
+			api.submit('Hello');
+			await waitFor(() => expect(api.input).toBe('Hello'));
+
+			api.submit('Hello');
+
+			const [first, second] = sentIds(submit);
+			expect(second).toBe(first);
+		});
+
+		test('a refused edit is sent again from its fork point with the same id', async () => {
+			historyWith('user-1');
+			mockModule.setMessages([{ type: 'human', content: 'Original message', id: 'user-1' }]);
+			const submit = refuseAll();
+			const { api } = renderForApi();
+			await api.edit(api.messages[0], 'Edited');
+			await waitFor(() => expect(api.error).not.toBeNull());
+
+			api.retry!();
+
+			expect(submit.mock.calls[1]).toEqual([
+				{ messages: [{ type: 'human', content: 'Edited', id: sentIds(submit)[0] }] },
+				{ forkFrom: 'c1' }
+			]);
+			expect(threadsGetHistoryMock).toHaveBeenCalledOnce();
+		});
+
+		test('after a failed fork-point read, Retry reads again and then runs', async () => {
+			const submit = refuseAll();
+			threadsGetHistoryMock.mockRejectedValueOnce(new Error('HTTP 503'));
+			mockModule.setMessages([{ type: 'ai', content: 'AI response', id: 'ai-1' }]);
+			const { api } = renderForApi();
+			await api.regenerate(api.messages[0]);
+			await waitFor(() => expect(api.error).not.toBeNull());
+			expect(submit).not.toHaveBeenCalled();
+			historyWith('ai-1');
+
+			api.retry!();
+
+			await waitFor(() => expect(submit).toHaveBeenCalledWith(undefined, { forkFrom: 'c1' }));
+		});
+	});
+
+	describe('a field write', () => {
+		const writeOptions = {
+			multitaskStrategy: 'enqueue',
+			config: { configurable: { state_only_submit: true } }
+		};
+		const isWrite = (input: unknown) => input != null && 'phase' in (input as object);
+		const writes = (submit: Mock) => submit.mock.calls.filter(([input]) => isWrite(input));
+		const sends = (submit: Mock) => submit.mock.calls.filter(([input]) => !isWrite(input));
+
+		/** Chat runs go as `chat` says; every field write is refused with a 502. */
+		function refuseWrites(chat: (input: unknown) => unknown = () => {}) {
+			const submit = vi.fn((input: unknown) => {
+				if (!isWrite(input)) return chat(input);
+				mockModule.setError(new Error('HTTP 502'));
+			});
+			mockModule.mockStreamCallbacks.submit = submit as (...args: unknown[]) => unknown;
+			return submit;
+		}
+
+		test('fails after a send: Retry writes the field again and sends nothing', async () => {
+			const submit = refuseWrites();
+			const { api } = renderForApi();
+			api.submit('Hello');
+			api.sync.field('phase').set('review');
+			await waitFor(() => expect(api.error?.message).toBe('HTTP 502'));
+
+			api.retry!();
+
+			expect(writes(submit)).toEqual([
+				[{ phase: 'review' }, writeOptions],
+				[{ phase: 'review' }, writeOptions]
+			]);
+			expect(sends(submit)).toHaveLength(1);
+		});
+
+		test('replaces a failed chat run on the card with its own error', async () => {
+			const submit = refuseWrites(() => mockModule.setError(new Error('Generation failed')));
+			const { api } = renderForApi();
+			api.submit('Hello');
+			await waitFor(() => expect(api.error?.message).toBe('Generation failed'));
+
+			api.sync.field('phase').set('review');
+
+			await waitFor(() => expect(api.error?.message).toBe('HTTP 502'));
+			api.retry!();
+			expect(writes(submit)).toHaveLength(2);
+			expect(sends(submit)).toHaveLength(1);
+		});
+
+		test('queued during a run, then refused when it runs: Retry repeats the write', async () => {
+			const submit = refuseWrites(() => mockModule.setIsLoading(true));
+			const { api } = renderForApi();
+			api.submit('Hello');
+
+			// The write is queued behind the run: its submit resolves, nothing has failed yet.
+			api.sync.field('phase').set('review');
+			expect(writes(submit)).toHaveLength(0);
+			mockModule.setIsLoading(false);
+
+			await waitFor(() => expect(api.error?.message).toBe('HTTP 502'));
+			api.retry!();
+			expect(writes(submit)).toHaveLength(2);
+			expect(sends(submit)).toHaveLength(1);
+		});
+
+		test('a failed chat run stays on the card when a queued write succeeds; Retry resends', async () => {
+			let settle!: () => void;
+			const submit = vi.fn((input: unknown) => {
+				if (isWrite(input) || submit.mock.calls.length > 1) return;
+				mockModule.setIsLoading(true);
+				return new Promise<void>((resolve) => (settle = resolve));
+			});
+			mockModule.mockStreamCallbacks.submit = submit as (...args: unknown[]) => unknown;
+			const { api } = renderForApi();
+			api.submit('Hello');
+			api.sync.field('phase').set('review');
+
+			mockModule.setError(new Error('Generation failed'));
+			mockModule.setIsLoading(false);
+			settle();
+			// The write runs, and clears the stream's error as a new run does.
+			await waitFor(() => expect(writes(submit)).toHaveLength(1));
+			expect(mockModule.mockStream.error).toBeNull();
+			expect(api.error?.message).toBe('Generation failed');
+
+			api.retry!();
+
+			const [first, again] = sends(submit);
+			expect(again).toEqual(first);
+		});
+
+		test('a stopped reply survives it', async () => {
+			mockModule.mockStreamCallbacks.submit = vi.fn((input: unknown) => {
+				if (isWrite(input)) return;
+				mockModule.setMessages([
+					{ type: 'human', content: 'Hello', id: 'user-1' },
+					{ type: 'ai', content: 'Partial response', id: 'ai-1' }
+				]);
+				mockModule.setUnfinished('ai-1');
+				mockModule.setIsLoading(true);
+			});
+			mockModule.mockStreamCallbacks.stop = vi.fn(() => mockModule.setIsLoading(false));
+			const { api } = renderForApi();
+			api.submit('Hello');
+			api.stop();
+
+			api.sync.field('phase').set('review');
+
+			await waitFor(() =>
+				expect(mockModule.mockStreamCallbacks.submit).toHaveBeenCalledWith(
+					{ phase: 'review' },
+					writeOptions
+				)
+			);
+			expect(api.messages).toEqual([
+				expect.objectContaining({ type: 'user', id: 'user-1' }),
+				expect.objectContaining({ type: 'ai', id: 'ai-1', stopped: true })
+			]);
+		});
+	});
+
+	test('a failed history load shows its error with no Retry', () => {
+		mockModule.setError(new Error('HTTP 503'));
+
+		const { api } = renderForApi();
+
+		expect(api.error?.message).toBe('HTTP 503');
+		expect(api.retry).toBeUndefined();
+	});
+
+	describe('submit without text', () => {
+		test('a submit that fails before its run starts lands in error', async () => {
+			// The stream rejects when setting up the thread fails, before any run starts.
+			mockModule.mockStreamCallbacks.submit = vi.fn(async () => {
+				throw new Error('Thread setup failed');
+			});
+			const { api } = renderForApi();
+
+			api.submit();
+
+			await waitFor(() => expect(api.error?.message).toBe('Thread setup failed'));
+			expect(api.input).toBe('');
+		});
 
 		test('submits exactly { messages: [] }, adds no message and leaves input alone', () => {
 			const submit = vi.fn();
@@ -443,7 +1135,7 @@ describe('Conversation', () => {
 				{ type: 'human', content: 'Earlier question', id: 'user-1' },
 				{ type: 'ai', content: 'Earlier answer', id: 'ai-1' }
 			]);
-			const api = renderForApi();
+			const { api } = renderForApi();
 			api.setInput('draft');
 
 			api.submit();
@@ -457,7 +1149,7 @@ describe('Conversation', () => {
 			const submit = vi.fn();
 			mockModule.mockStreamCallbacks.submit = submit;
 			mockModule.setIsThreadLoading(true);
-			const api = renderForApi();
+			const { api } = renderForApi();
 
 			api.submit();
 			expect(submit).not.toHaveBeenCalled();
@@ -471,64 +1163,81 @@ describe('Conversation', () => {
 			const submit = vi.fn();
 			mockModule.mockStreamCallbacks.submit = submit;
 			mockModule.setIsLoading(true);
-			const api = renderForApi();
+			const { api } = renderForApi();
 
 			api.submit();
 
 			expect(submit).not.toHaveBeenCalled();
 		});
 
-		test('surfaces a failure like a failed submit with text', async () => {
-			mockModule.mockStreamCallbacks.submit = vi.fn(async () => {
+		test('surfaces a failure like a failed submit with text; Retry repeats it as such', async () => {
+			const submit = vi.fn(async () => {
 				mockModule.setError(new Error('Generation failed'));
 			});
+			mockModule.mockStreamCallbacks.submit = submit;
 			// `empty` keeps the default composition, so the error card renders as for text.
-			const api = renderForApi('empty');
+			const { api } = renderForApi('empty');
 
 			api.submit();
 
 			expect(await screen.findByTestId('chat-error')).toHaveTextContent(m.slg_error_generic());
 			expect(api.error?.message).toBe('Generation failed');
 			expect(screen.getByPlaceholderText('Ask your agent…')).toHaveValue('');
+
+			api.retry!();
+			expect(submit.mock.calls).toEqual([[{ messages: [] }], [{ messages: [] }]]);
 		});
 
 		test('an empty string is sent as a human message, not treated as no text', () => {
 			const submit = vi.fn();
 			mockModule.mockStreamCallbacks.submit = submit;
-			const api = renderForApi();
+			const { api } = renderForApi();
 
 			api.submit('');
 
-			expect(submit).toHaveBeenCalledExactlyOnceWith({
-				messages: [{ type: 'human', content: '' }]
-			});
+			expect(submit).toHaveBeenCalledExactlyOnceWith(
+				{ messages: [{ type: 'human', content: '', id: expect.any(String) }] },
+				expect.anything()
+			);
 		});
 
 		test('text is sent as a human message and clears input', () => {
 			const submit = vi.fn();
 			mockModule.mockStreamCallbacks.submit = submit;
-			const api = renderForApi();
+			const { api } = renderForApi();
 			api.setInput('Hello');
 
 			api.submit('Hello');
 
-			expect(submit).toHaveBeenCalledExactlyOnceWith({
-				messages: [{ type: 'human', content: 'Hello' }]
-			});
+			expect(submit).toHaveBeenCalledExactlyOnceWith(
+				{ messages: [{ type: 'human', content: 'Hello', id: expect.any(String) }] },
+				expect.anything()
+			);
 			expect(api.input).toBe('');
 		});
 
-		test('text is accepted while the thread history is loading', () => {
+		test('text is not sent before the thread history has loaded', () => {
 			const submit = vi.fn();
 			mockModule.mockStreamCallbacks.submit = submit;
 			mockModule.setIsThreadLoading(true);
-			const api = renderForApi();
+			const { api } = renderForApi();
+			api.setInput('Hello');
 
 			api.submit('Hello');
 
-			expect(submit).toHaveBeenCalledExactlyOnceWith({
-				messages: [{ type: 'human', content: 'Hello' }]
-			});
+			expect(submit).not.toHaveBeenCalled();
+			expect(api.input).toBe('Hello');
+		});
+
+		test('the default composer is off while the thread history loads', async () => {
+			mockModule.setIsThreadLoading(true);
+			renderConversation();
+			const textbox = screen.getByPlaceholderText('Ask your agent…');
+
+			expect(textbox).toBeDisabled();
+
+			mockModule.setIsThreadLoading(false);
+			await waitFor(() => expect(textbox).toBeEnabled());
 		});
 
 		test('the default composer does not submit blank input', async () => {
