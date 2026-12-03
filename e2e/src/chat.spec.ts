@@ -444,6 +444,27 @@ test.describe('Runs outlive the page', () => {
 		await second.close();
 	});
 
+	test('Stop on the run joined after a reload cancels it on the server', async ({ page, chat }) => {
+		test.setTimeout(90_000);
+		const threadId = currentThread(page);
+		await startLongReply(page, chat, threadId);
+
+		await page.reload();
+		await expect(chat.stopButton).toBeVisible();
+		const cancel = page.waitForRequest(
+			(request) =>
+				request.method() === 'POST' && new URL(request.url()).pathname.endsWith('/cancel'),
+			{ timeout: 10_000 }
+		);
+		await chat.stopButton.click();
+		await cancel;
+
+		await expect(chat.sendButton).toBeVisible();
+		await expect(async () => {
+			expect(await runStatuses(page, threadId)).toEqual(['interrupted']);
+		}).toPass({ timeout: 15_000 });
+	});
+
 	test('leaving mid-run does not cancel the run', async ({ page, chat, sidebar }) => {
 		test.setTimeout(90_000);
 		const threadId = currentThread(page);
