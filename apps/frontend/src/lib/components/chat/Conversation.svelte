@@ -128,7 +128,12 @@
 	const langGraphClient = ctx.client;
 	const assistantId = ctx.assistantId;
 
-	const stream = useStream({ client: langGraphClient, assistantId, threadId });
+	const stream = useStream({
+		client: langGraphClient,
+		assistantId,
+		threadId,
+		onCreated: ({ runId }) => runCreated(runId)
+	});
 
 	// `useMessageMetadata` reads the metadata of one message id, which a getter supplies: point
 	// it at an id, then read `current`. Reading it inside a `$derived` tracks the metadata.
@@ -271,13 +276,30 @@
 		const onError = (error: unknown) => {
 			if (!isCancellationError(error)) failed = { action, error: asError(error) };
 		};
+		// A write while a run goes is queued, and dispatched later: it is not tracked.
+		const record = action.kind !== 'write' || !stream.isLoading ? { stopRequested: false } : null;
+		if (record) started = record;
 		try {
 			await stream.submit(input, { ...options, onError });
 			return true;
 		} catch (error) {
+			// It failed before `run.start`: no id will come.
+			if (record && started === record) started = undefined;
 			onError(error);
 			return false;
 		}
+	}
+
+	// The run started here: its id once `run.start` answers, and whether Stop was pressed before
+	// that. The stream had no id to cancel then, so the cancel goes once the id comes (the
+	// Stop-before-run-id issue #487); the stream reports the id also after Stop. One record: the
+	// next run started here replaces it, and a field write queued behind the stopped run and
+	// dispatched before its id arrives can take that cancel.
+	let started: { id?: string; stopRequested: boolean } | undefined;
+	function runCreated(runId: string) {
+		if (!started || started.id !== undefined) return;
+		started.id = runId;
+		if (started.stopRequested) cancelRun(runId);
 	}
 
 	// `stream.error` holds the last run's failure whoever started it, and a queued write that
@@ -406,16 +428,20 @@
 			if (!actionStarted) stoppedWhileLooking = true;
 		}
 		void stream.stop();
+		if (started && started.id === undefined) started.stopRequested = true;
 		cancelJoinedRuns();
 	}
 
 	// A failed cancel is ignored, as the stream ignores it for its own runs (a server may answer
-	// 404 for a run that ended, the ended-run cancel issue #291), and so is the cancel of a joined
-	// run that ended before a later Stop: the ids stay until a chat action starts, as a pending one
-	// may go on after the first.
+	// 404 for a run that ended, the ended-run cancel issue #291).
+	function cancelRun(runId: string) {
+		void langGraphClient.runs.cancel(threadId, runId).catch(() => {});
+	}
+
+	// So is the cancel of a joined run that ended before a later Stop: the ids stay until a chat
+	// action starts, as a pending one may go on after the first.
 	function cancelJoinedRuns() {
-		for (const runId of joinedRuns)
-			void langGraphClient.runs.cancel(threadId, runId).catch(() => {});
+		for (const runId of joinedRuns) cancelRun(runId);
 	}
 
 	// The stream opens a thread whose checkpoint has nodes left to run as busy, and waits for its
