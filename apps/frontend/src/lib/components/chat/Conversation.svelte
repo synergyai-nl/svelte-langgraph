@@ -132,7 +132,10 @@
 		client: langGraphClient,
 		assistantId,
 		threadId,
-		onCreated: ({ runId }) => runCreated(runId)
+		onCreated: ({ runId }) => runCreated(runId),
+		onCompleted: ({ runId }) => {
+			if (started && runId !== undefined && runId === started.id) started.ended = true;
+		}
 	});
 
 	// `useMessageMetadata` reads the metadata of one message id, which a getter supplies: point
@@ -249,11 +252,20 @@
 	// stored them: the next action clears this, and a remount (reload, thread switch) starts empty.
 	let stoppedReplies = $state.raw<AIMessage[]>([]);
 
+	// A reply the stream keeps at Stop, as it was then, shown marked stopped in its place, also
+	// when later chunks reach the stream, until the next chat action (see `stopGeneration`).
+	let stoppedInPlace = $state.raw<AIMessage>();
+	// The AI messages shown when the last chat action started.
+	let repliesAtAction = new Set<string>();
+
 	function withStoppedReplies(converted: Message[]): Message[] {
-		if (stoppedReplies.length === 0) return converted;
+		if (stoppedReplies.length === 0 && !stoppedInPlace) return converted;
 		const ids = new Set(converted.map((m) => m.id));
 		const gone = stoppedReplies.filter((m) => !ids.has(m.id));
-		return [...converted, ...gone.map((m): AIMessage => ({ ...m, stopped: true }))];
+		const shown = converted.map((m) =>
+			m.id === stoppedInPlace?.id ? { ...stoppedInPlace, stopped: true } : m
+		);
+		return [...shown, ...gone.map((m): AIMessage => ({ ...m, stopped: true }))];
 	}
 
 	let messages = $derived(withStoppedReplies(mapMessages(stream.messages)));
@@ -277,7 +289,10 @@
 			if (!isCancellationError(error)) failed = { action, error: asError(error) };
 		};
 		// A write while a run goes is queued, and dispatched later: it is not tracked.
-		const record = action.kind !== 'write' || !stream.isLoading ? { stopRequested: false } : null;
+		const record =
+			action.kind !== 'write' || !stream.isLoading
+				? { chat: action.kind !== 'write', ended: false, stopRequested: false }
+				: null;
 		if (record) started = record;
 		try {
 			await stream.submit(input, { ...options, onError });
@@ -295,8 +310,17 @@
 	// Stop-before-run-id issue #487); the stream reports the id also after Stop. One record: the
 	// next run started here replaces it, and a field write queued behind the stopped run and
 	// dispatched before its id arrives can take that cancel.
-	let started: { id?: string; stopRequested: boolean } | undefined;
+	//
+	// `chat` and `ended` serve the issue on Stop after opening a thread with earlier runs #491:
+	// the stream can take a replayed end of an earlier run for the end of the one it just
+	// started, report that run ended (`onCompleted`), and forget its id while the run goes on.
+	// Its Stop then cancels nothing and keeps the reply, so Stop cancels a chat action's run
+	// here, and marks its reply stopped. Remove with the SDK fix (lifecycle events matched to the
+	// submitted run by run id).
+	let started: { chat: boolean; id?: string; ended: boolean; stopRequested: boolean } | undefined;
 	function runCreated(runId: string) {
+		// Another run's id (a field write queued behind this one): this record is done with.
+		if (started?.id !== undefined && started.id !== runId) started = undefined;
 		if (!started || started.id !== undefined) return;
 		started.id = runId;
 		if (started.stopRequested) cancelRun(runId);
@@ -323,12 +347,14 @@
 	// reply too many.
 	function beginAction() {
 		stoppedReplies = [];
+		stoppedInPlace = undefined;
 		failed = undefined;
 		dismissed = undefined;
 		// From here the stream follows this action's run; Stop no longer cancels the joined ones.
 		joinedRuns = [];
 		actionStarted = true;
 		aiMessageCountAtSubmit = messages.filter((m) => m.type === 'ai').length;
+		repliesAtAction = new Set(messages.filter((m) => m.type === 'ai').map((m) => m.id));
 	}
 
 	// `stream.submit` resolves once the run settles, with a failure passed to its `onError`; it
@@ -426,6 +452,19 @@
 			const lastUser = messages.findLastIndex((m) => m.type === 'user');
 			stoppedReplies = messages.slice(lastUser + 1).filter((m): m is AIMessage => m.type === 'ai');
 			if (!actionStarted) stoppedWhileLooking = true;
+			// Only when the stream reported this run ended while it still shows it going (#491):
+			// on the normal Stop path the stream cancels the run itself.
+			if (started?.chat && started.ended && started.id !== undefined) {
+				cancelRun(started.id);
+				started = undefined;
+				// The run's newest reply, if it has one yet: one not shown when the action started,
+				// and not one the server stored already (a tool call whose tool is running).
+				const reply = messages.findLast(
+					(m): m is AIMessage =>
+						m.type === 'ai' && !repliesAtAction.has(m.id) && !echoedIds.has(m.id)
+				);
+				if (reply) stoppedInPlace = reply;
+			}
 		}
 		void stream.stop();
 		if (started && started.id === undefined) started.stopRequested = true;
