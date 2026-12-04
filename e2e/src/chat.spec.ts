@@ -548,6 +548,73 @@ test.describe('A thread whose last run failed', () => {
 		await expect.poll(() => streamed).toBe(true);
 		releaseRuns();
 		await expect(chat.sendButton).toBeVisible();
+		await expect(
+			page.getByTestId('chat-error').getByRole('button', { name: 'Retry' })
+		).toBeVisible();
+	});
+
+	test('shows the failure after a reload; Retry answers the message', async ({ page, chat }) => {
+		const message = `Failed, then reloaded ${randomUUID()}`;
+		await failRun(page, chat, message);
+
+		// The first runs read answers as if the run still went, and only then does the stream
+		// replay its failure. The read after the stream turned idle is held.
+		let reads = 0;
+		let releaseFirst!: () => void;
+		const firstAnswered = new Promise<void>((resolve) => (releaseFirst = resolve));
+		let releaseSecond!: () => void;
+		const secondHeld = new Promise<void>((resolve) => (releaseSecond = resolve));
+		await page.route(
+			(url) => url.pathname.endsWith('/runs'),
+			async (route) => {
+				reads += 1;
+				if (reads === 1) {
+					const response = await route.fetch();
+					const runs = (await response.json()) as Array<Record<string, unknown>>;
+					await route.fulfill({
+						response,
+						json: runs.map((run) => ({ ...run, status: 'running' }))
+					});
+					return;
+				}
+				await secondHeld;
+				await route.continue();
+			}
+		);
+		page.on('requestfinished', (request) => {
+			if (new URL(request.url()).pathname.endsWith('/runs')) releaseFirst();
+		});
+		await page.route(`${LANGGRAPH_CONFIG.apiUrl}/threads/*/stream/events`, async (route) => {
+			await firstAnswered;
+			await route.continue();
+		});
+		await page.reload();
+
+		// The stream replayed the failure and turned idle, and sets no error for a run it joined.
+		const errorCard = page.getByTestId('chat-error');
+		await expect.poll(() => reads).toBe(2);
+		await expect(chat.userMessage(message)).toBeVisible();
+		await expect(chat.sendButton).toBeVisible();
+		await expect(errorCard).toHaveCount(0);
+		releaseSecond();
+		await expect(errorCard).toBeVisible();
+
+		// Retry starts a run without text; it also writes a phase the graph takes.
+		let sent: unknown;
+		await page.route(
+			'**/threads/*/commands',
+			(route) => {
+				const command = route.request().postDataJSON();
+				sent = command.params.input.messages;
+				command.params.input.phase = 'research';
+				return route.continue({ postData: JSON.stringify(command) });
+			},
+			{ times: 1 }
+		);
+		await errorCard.getByRole('button', { name: 'Retry' }).click();
+		await expect(errorCard).toHaveCount(0);
+		await chat.expectAiReply(message);
+		expect(sent).toEqual([]);
 	});
 });
 

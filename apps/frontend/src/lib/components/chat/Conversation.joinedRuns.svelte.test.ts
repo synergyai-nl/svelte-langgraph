@@ -45,7 +45,8 @@ function holdRunsRead() {
 
 beforeEach(() => {
 	mockModule.resetMock();
-	listRuns = vi.fn();
+	// Unanswered unless a test answers it.
+	listRuns = vi.fn(() => new Promise(() => {}));
 	cancelRun = vi.fn().mockResolvedValue(undefined);
 	// As the SDK's `stop()` does: the stream is idle after it.
 	stop = vi.fn(() => mockModule.setIsLoading(false));
@@ -226,5 +227,170 @@ describe('Conversation, Stop on a run joined at mount', () => {
 		api.stop();
 
 		expect(cancelRun).toHaveBeenCalledWith('test-123', 'run-2');
+	});
+});
+
+describe('Conversation, a joined run that failed', () => {
+	test('shows once the stream turns idle; Retry starts a run without text', async () => {
+		const submit = vi.fn();
+		mockModule.mockStreamCallbacks.submit = submit;
+		listRuns
+			.mockResolvedValueOnce([{ run_id: 'run-1', status: 'running' }])
+			.mockResolvedValueOnce([{ run_id: 'run-1', status: 'error' }]);
+		mockModule.setIsLoading(true);
+		renderConversation();
+		await waitFor(() => expect(listRuns).toHaveBeenCalledOnce());
+		await tick();
+
+		// The run fails: the stream turns idle, and sets no error for a run it joined.
+		mockModule.setIsLoading(false);
+		await userEvent.setup().click(await screen.findByRole('button', { name: 'Retry' }));
+
+		expect(listRuns).toHaveBeenCalledTimes(2);
+		expect(submit).toHaveBeenCalledExactlyOnceWith({ messages: [] });
+		expect(screen.queryByTestId('chat-error')).not.toBeInTheDocument();
+	});
+
+	test('the read after the joined run ended leaves the stream alone', async () => {
+		let answer!: (runs: unknown[]) => void;
+		listRuns
+			.mockResolvedValueOnce([{ run_id: 'run-1', status: 'running' }])
+			.mockReturnValueOnce(new Promise((resolve) => (answer = resolve)));
+		mockModule.setIsLoading(true);
+		renderConversation();
+		await waitFor(() => expect(listRuns).toHaveBeenCalledOnce());
+		await tick();
+		mockModule.setIsLoading(false);
+		await waitFor(() => expect(listRuns).toHaveBeenCalledTimes(2));
+
+		// A field write queued behind the joined run starts; the read saw no run going.
+		mockModule.setIsLoading(true);
+		answer([{ run_id: 'run-1', status: 'success' }]);
+		await tick();
+		await tick();
+
+		expect(stop).not.toHaveBeenCalled();
+		expect(mockModule.mockStream.isLoading).toBe(true);
+	});
+
+	test('a joined run that succeeds shows no card', async () => {
+		listRuns
+			.mockResolvedValueOnce([{ run_id: 'run-1', status: 'running' }])
+			.mockResolvedValueOnce([{ run_id: 'run-1', status: 'success' }]);
+		mockModule.setIsLoading(true);
+		renderConversation();
+		await waitFor(() => expect(listRuns).toHaveBeenCalledOnce());
+		await tick();
+
+		mockModule.setIsLoading(false);
+		await waitFor(() => expect(listRuns).toHaveBeenCalledTimes(2));
+		await tick();
+
+		expect(screen.queryByTestId('chat-error')).not.toBeInTheDocument();
+	});
+
+	test.each(['error', 'timeout'])(
+		'with no run going and the newest ended in %s, shows the card idle',
+		async (status) => {
+			listRuns.mockResolvedValue([
+				{ run_id: 'run-2', status },
+				{ run_id: 'run-1', status: 'success' }
+			]);
+			mockModule.setIsLoading(true);
+			renderConversation();
+
+			await screen.findByRole('button', { name: 'Retry' });
+			expect(stop).toHaveBeenCalledOnce();
+			expect(screen.queryByTestId('message-stopped')).not.toBeInTheDocument();
+		}
+	);
+
+	test('a failure shown already is kept', async () => {
+		const answer = holdRunsRead();
+		mockModule.setIsLoading(true);
+		const api = renderForApi();
+		await waitFor(() => expect(listRuns).toHaveBeenCalled());
+		// The replay ended the busy state; a regenerate then fails to read the history.
+		mockModule.setIsLoading(false);
+		api.regenerate(api.messages[1]);
+		await waitFor(() => expect(api.error).not.toBeNull());
+		const shown = api.error;
+
+		answer([{ run_id: 'run-1', status: 'error' }]);
+		await tick();
+		await tick();
+
+		expect(api.error).toBe(shown);
+	});
+
+	/** The joined run `run-1` ends; the second read answers `second` (newest first). */
+	async function joinedRunEnds(second: unknown[]) {
+		listRuns
+			.mockResolvedValueOnce([{ run_id: 'run-1', status: 'running' }])
+			.mockResolvedValueOnce(second);
+		mockModule.setIsLoading(true);
+		const api = renderForApi();
+		await waitFor(() => expect(listRuns).toHaveBeenCalledOnce());
+		await tick();
+		mockModule.setIsLoading(false);
+		await waitFor(() => expect(listRuns).toHaveBeenCalledTimes(2));
+		await tick();
+		return api;
+	}
+
+	test('a run started since, still going, does not hide the joined failure', async () => {
+		const api = await joinedRunEnds([
+			{ run_id: 'run-2', status: 'running' },
+			{ run_id: 'run-1', status: 'error' }
+		]);
+		expect(api.error).not.toBeNull();
+
+		// That run is not one the conversation joined: Stop leaves its cancel to the stream.
+		mockModule.setIsLoading(true);
+		api.stop();
+		expect(cancelRun).not.toHaveBeenCalledWith('test-123', 'run-2');
+	});
+
+	test('a run started since that succeeded does not hide the joined failure', async () => {
+		const api = await joinedRunEnds([
+			{ run_id: 'run-2', status: 'success' },
+			{ run_id: 'run-1', status: 'error' }
+		]);
+		expect(api.error).not.toBeNull();
+	});
+
+	test('an error the stream shows is kept', async () => {
+		const answer = holdRunsRead();
+		mockModule.setIsLoading(true);
+		const api = renderForApi();
+		await waitFor(() => expect(listRuns).toHaveBeenCalled());
+		// The stream fails (a transport error) and turns idle before the read answers.
+		const streamError = new Error('Stream failed');
+		mockModule.setError(streamError);
+		mockModule.setIsLoading(false);
+		await waitFor(() => expect(api.error).toBe(streamError));
+
+		answer([{ run_id: 'run-1', status: 'error' }]);
+		await tick();
+		await tick();
+
+		expect(api.error).toBe(streamError);
+	});
+
+	test('runs that ended while the read at mount was out are judged at once', async () => {
+		let answer!: (runs: unknown[]) => void;
+		listRuns
+			.mockReturnValueOnce(new Promise((resolve) => (answer = resolve)))
+			.mockResolvedValueOnce([{ run_id: 'run-1', status: 'error' }]);
+		mockModule.setIsLoading(true);
+		renderConversation();
+		await waitFor(() => expect(listRuns).toHaveBeenCalledOnce());
+		// The stream replays the run's end and turns idle; the read saw the run still going.
+		mockModule.setIsLoading(false);
+		await tick();
+		answer([{ run_id: 'run-1', status: 'running' }]);
+
+		await screen.findByRole('button', { name: 'Retry' });
+		expect(listRuns).toHaveBeenCalledTimes(2);
 	});
 });
