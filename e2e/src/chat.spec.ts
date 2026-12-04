@@ -465,6 +465,41 @@ test.describe('Runs outlive the page', () => {
 		}).toPass({ timeout: 15_000 });
 	});
 
+	test('Stop before the run id arrived cancels the run on the server', async ({ page, chat }) => {
+		test.setTimeout(90_000);
+		const threadId = currentThread(page);
+		// `run.start` reaches the server; its answer, with the run id, is held until after Stop.
+		let release!: () => void;
+		const held = new Promise<void>((resolve) => (release = resolve));
+		await page.route(
+			'**/threads/*/commands',
+			async (route) => {
+				const response = await route.fetch();
+				await held;
+				await route.fulfill({ response });
+			},
+			{ times: 1 }
+		);
+		const testInput = Array.from({ length: 8 }, () => randomUUID().replace(/-/g, '')).join('');
+		await chat.textInput.fill(testInput);
+		await chat.textInput.press('Enter');
+		await expect.poll(() => runStatuses(page, threadId)).toEqual(['running']);
+
+		await chat.stopButton.click();
+		await expect(chat.sendButton).toBeVisible();
+		const cancel = page.waitForRequest(
+			(request) =>
+				request.method() === 'POST' && new URL(request.url()).pathname.endsWith('/cancel'),
+			{ timeout: 10_000 }
+		);
+		release();
+		await cancel;
+
+		await expect(async () => {
+			expect(await runStatuses(page, threadId)).toEqual(['interrupted']);
+		}).toPass({ timeout: 15_000 });
+	});
+
 	test('leaving mid-run does not cancel the run', async ({ page, chat, sidebar }) => {
 		test.setTimeout(90_000);
 		const threadId = currentThread(page);

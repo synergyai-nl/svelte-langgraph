@@ -7,6 +7,7 @@ import Conversation, { type ConversationApi } from './Conversation.svelte';
 import { makeContext, makeMockClient } from './__tests__/testContext.js';
 import * as mockModule from '../__tests__/mockUseStream.svelte';
 import * as m from '#lib/paraglide/messages.js';
+import { useStream } from '@langchain/svelte';
 
 /**
  * Ported from the deleted `Chat.svelte.test.ts` (see git history at `906acf6`) onto `Conversation`,
@@ -29,6 +30,7 @@ const submitFeedbackMock = vi.fn();
 const threadsGetMock: Mock = vi.fn();
 const threadsUpdateMock: Mock = vi.fn();
 const threadsGetHistoryMock: Mock = vi.fn();
+const runsCancelMock: Mock = vi.fn();
 
 /** Thread history where the message `id` first shows in checkpoint `c2`, after `c1`. */
 function historyWith(id: string) {
@@ -45,6 +47,7 @@ function historyWith(id: string) {
 function renderConversation(overrides: Record<string, unknown> = {}) {
 	const client = makeMockClient({
 		threads: { get: threadsGetMock, update: threadsUpdateMock, getHistory: threadsGetHistoryMock },
+		runs: { list: vi.fn(() => new Promise(() => {})), cancel: runsCancelMock },
 		submitFeedback: submitFeedbackMock
 	});
 	const ctx = makeContext({ client, assistantId: 'assistant-1' });
@@ -71,6 +74,7 @@ beforeEach(() => {
 	threadsUpdateMock.mockReset().mockResolvedValue({});
 	threadsGetHistoryMock.mockReset().mockResolvedValue([]);
 	submitFeedbackMock.mockReset().mockResolvedValue(undefined);
+	runsCancelMock.mockReset().mockResolvedValue(undefined);
 });
 
 describe('Conversation', () => {
@@ -364,6 +368,47 @@ describe('Conversation', () => {
 			expect(document.querySelector('[data-message-type="user"]')).toHaveTextContent('Hello');
 			expect(textbox).toHaveValue('Next');
 			expect(textbox).toHaveFocus();
+		});
+
+		/** The stream's report that `run.start` answered with the run id (`useStream`'s `onCreated`). */
+		const created = (runId: string) =>
+			(
+				vi.mocked(useStream).mock.lastCall![0] as { onCreated: (info: { runId: string }) => void }
+			).onCreated({ runId });
+
+		test('before the run id arrived, the run is cancelled once it does', () => {
+			// The server refuses a run that ended meanwhile; the refusal is not left unhandled.
+			runsCancelMock.mockRejectedValue(new Error('HTTP 404'));
+			mockModule.mockStreamCallbacks.submit = vi.fn(() => mockModule.setIsLoading(true));
+			const stop = vi.fn(() => mockModule.setIsLoading(false));
+			mockModule.mockStreamCallbacks.stop = stop;
+			const { api } = renderForApi();
+
+			api.submit('Hello');
+			api.stop();
+			expect(stop).toHaveBeenCalledOnce();
+			expect(runsCancelMock).not.toHaveBeenCalled();
+			created('run-1');
+
+			expect(runsCancelMock).toHaveBeenCalledExactlyOnceWith('test-123', 'run-1');
+			// The next run is not cancelled.
+			api.submit('Again');
+			created('run-2');
+			expect(runsCancelMock).toHaveBeenCalledOnce();
+		});
+
+		test('after the run id arrived, the stream cancels the run itself', () => {
+			mockModule.mockStreamCallbacks.submit = vi.fn(() => mockModule.setIsLoading(true));
+			const stop = vi.fn(() => mockModule.setIsLoading(false));
+			mockModule.mockStreamCallbacks.stop = stop;
+			const { api } = renderForApi();
+
+			api.submit('Hello');
+			created('run-1');
+			api.stop();
+
+			expect(stop).toHaveBeenCalledOnce();
+			expect(runsCancelMock).not.toHaveBeenCalled();
 		});
 	});
 

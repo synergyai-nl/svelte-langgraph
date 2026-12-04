@@ -15,6 +15,18 @@ Each entry has this format:
 - **What to do**: numbered steps.
 - **How to check**: one command or request.
 
+## 2026-12-03 — Stop before the run id arrived cancels the run ([#495](https://github.com/synergyai-nl/svelte-langgraph/pull/495))
+
+**What changed.** Stop pressed after a send, an edit, a regenerate, a run without text or a field write started while no run goes, but before `run.start` answered with the run id, now cancels the run on the server once the id arrives (`useStream`'s `onCreated`, which the stream calls also after Stop). Before, the stream had no id to cancel then, so the run went on and its messages showed after a reload. A failed cancel is ignored, as the stream ignores it for its own runs. One Stop is remembered at a time: a run started before the id of a stopped one arrives takes that slot over, and a field write queued behind the stopped run and dispatched before its id arrives can take that cancel. The item ships the new `Conversation.svelte`.
+
+**Who is affected.** Apps that installed the chat item. Nobody needs to act beyond updating.
+
+**What to do.**
+
+1. Update `chat-core` (see "Updating" in `apps/frontend/README.md`).
+
+**How to check.** Run `moon run e2e:test -- src/chat.spec.ts -g "Stop before the run id"`.
+
 ## 2026-12-03 — A run joined at mount that fails shows the error card ([#494](https://github.com/synergyai-nl/svelte-langgraph/pull/494))
 
 **What changed.** A thread whose newest run ended in `error` or `timeout` opens with the error card, on every open while that is so; on the page, the next chat action clears it. A run the conversation joined at mount that fails shows the card too. Retry on that card starts a run without text (`api.submit()`, input `{ messages: [] }`); whether it answers the last message is up to the graph. How: when the history load ends busy, `Conversation` reads the thread's runs (see the entry on a thread whose last run failed). With none going, it judges the newest run; otherwise it reads them once more when the runs it joined have ended, and shows the card when one of them failed and none still goes. Runs started since are not judged, and an error shown already stays. This works also when the server's replay of the run is gone. `api.error.message` is then the English literal "The run failed": the default card shows its own localized text, but a custom `children` that renders `error.message` shows the literal. Before, the conversation turned idle with no error and no Retry: a joined run's failed lifecycle event does not set the stream's `error`. The item ships the new `Conversation.svelte`.
