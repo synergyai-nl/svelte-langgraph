@@ -15,6 +15,18 @@ Each entry has this format:
 - **What to do**: numbered steps.
 - **How to check**: one command or request.
 
+## 2026-12-04 — Stop cancels the first send on a thread with earlier runs ([#496](https://github.com/synergyai-nl/svelte-langgraph/pull/496))
+
+**What changed.** On an idle thread with earlier runs, the first send opens the event stream, which replays an earlier run's end. The stream can take that for the end of the send's run and forget its id while the run goes on, so its Stop sent no cancel and the reply kept growing, unmarked. `Conversation` now keeps the id the stream reports through `useStream`'s `onCreated`; when the stream has reported that run ended (`onCompleted`) yet still shows it going, Stop cancels it and marks the reply stopped. A failed cancel is ignored. The root cause is the SDK telling runs apart only by `synth:` event ids, which the server does not send. When the stream shows the page idle while that run still goes, there is no Stop to press; that case needs the SDK fix. A field write as the first submit of a visit is not covered: Stop does not cancel it. The item ships the new `Conversation.svelte`.
+
+**Who is affected.** Apps that installed the chat item. Nobody needs to act beyond updating.
+
+**What to do.**
+
+1. Update `chat-core` (see "Updating" in `apps/frontend/README.md`).
+
+**How to check.** Run `moon run frontend:test -- src/lib/components/chat/Conversation.svelte.test.ts -t "took as ended"`. In your app: on a thread with a finished run, reload, send, and press Stop while the reply streams: one cancel request goes, and the reply shows Stopped.
+
 ## 2026-12-03 — Stop before the run id arrived cancels the run ([#495](https://github.com/synergyai-nl/svelte-langgraph/pull/495))
 
 **What changed.** Stop pressed after a send, an edit, a regenerate, a run without text or a field write started while no run goes, but before `run.start` answered with the run id, now cancels the run on the server once the id arrives (`useStream`'s `onCreated`, which the stream calls also after Stop). Before, the stream had no id to cancel then, so the run went on and its messages showed after a reload. A failed cancel is ignored, as the stream ignores it for its own runs. One Stop is remembered at a time: a run started before the id of a stopped one arrives takes that slot over, and a field write queued behind the stopped run and dispatched before its id arrives can take that cancel. The item ships the new `Conversation.svelte`.
