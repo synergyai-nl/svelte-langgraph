@@ -24,7 +24,10 @@
 		chatStarted: boolean;
 		/** `false` while the in-flight run's final AI answer hasn't started yet (still "thinking"). */
 		finalAnswerStarted: boolean;
-		/** Current (non-cancellation) generation error, if any. */
+		/**
+		 * Current (non-cancellation) generation error, if any. With no action taken yet, it can be a
+		 * run that failed before or at mount (a thread whose last run failed).
+		 */
 		error: Error | null;
 		/**
 		 * Start a run. With `text`, sends it as a new user message, whatever it is: guard blank input
@@ -46,8 +49,9 @@
 		 * already is not stored twice. When a refused send's text was put back in the composer,
 		 * Retry sends it only while it is unchanged (the whole input, or its first paragraph ahead
 		 * of a draft): it takes the text out and leaves the draft. If the user changed it, Retry
-		 * clears the error and leaves `input` as it is. `undefined` while no action failed (a
-		 * failed history load).
+		 * clears the error and leaves `input` as it is. For a run that failed before or at mount,
+		 * Retry starts a run without text. `undefined` while no action failed (a failed history
+		 * load).
 		 */
 		retry: (() => void) | undefined;
 		/** Stop the in-flight run and cancel it on the server, also a run joined at mount. */
@@ -420,6 +424,7 @@
 	// history load ends busy, one read of the thread's runs: the runs going are the ones the stream
 	// joined; with none going, the stream stops waiting. With `stream.stop()`, not
 	// `stopGeneration`: no reply is marked stopped. A failed read leaves the stream as it was.
+	// Once the joined runs ended, a second read says whether one failed (`checkJoinedRuns`).
 	let joinedRuns: string[] = [];
 	let lookedUp = false;
 	// Stop on the joined run while the read is out: the read cancels what it finds.
@@ -433,23 +438,56 @@
 		if (stream.isLoading) untrack(() => void lookUpJoinedRuns());
 	});
 
-	async function lookUpJoinedRuns() {
-		let runs;
-		stoppedWhileLooking = false;
+	async function readRuns() {
 		try {
-			runs = await langGraphClient.runs.list(threadId, { signal: lookup.signal });
+			return await langGraphClient.runs.list(threadId, { signal: lookup.signal });
 		} catch (error) {
 			if (!lookup.signal.aborted) console.warn("Could not read the thread's runs", error);
+		}
+	}
+	const isGoing = (status: string) => status === 'running' || status === 'pending';
+	const isFailed = (status?: string) => status === 'error' || status === 'timeout';
+
+	async function lookUpJoinedRuns() {
+		stoppedWhileLooking = false;
+		const runs = await readRuns();
+		// A chat action started meanwhile: the stream follows that run now.
+		if (!runs || actionStarted) return;
+		const going = runs.filter((run) => isGoing(run.status)).map((run) => run.run_id);
+		joinedRuns = going;
+		if (stoppedWhileLooking) {
+			cancelJoinedRuns();
 			return;
 		}
-		const going = runs
-			.filter((run) => run.status === 'running' || run.status === 'pending')
-			.map((run) => run.run_id);
-		// A chat action started meanwhile: the stream follows that run now.
-		if (actionStarted) return;
-		joinedRuns = going;
-		if (stoppedWhileLooking) cancelJoinedRuns();
-		else if (going.length === 0 && stream.isLoading) void stream.stop();
+		if (going.length > 0) {
+			// They ended meanwhile: no end to wait for.
+			if (!stream.isLoading) void checkJoinedRuns();
+			return;
+		}
+		// None going: the newest run (the list comes newest first) has ended.
+		if (isFailed(runs[0]?.status)) showJoinedFailure();
+		if (stream.isLoading) void stream.stop();
+	}
+
+	// The runs joined at mount ended: did one fail? Read once, judging only those runs, not one
+	// started since (a field write queued behind them); the read only decides the card. With one
+	// of them still going (a pending one after the first), it shows none.
+	let judged = false;
+	async function checkJoinedRuns() {
+		judged = true;
+		const ids = joinedRuns;
+		const runs = (await readRuns())?.filter((run) => ids.includes(run.run_id));
+		if (!runs || actionStarted || runs.some((run) => isGoing(run.status))) return;
+		if (runs.some((run) => isFailed(run.status))) showJoinedFailure();
+	}
+
+	// A failed run the stream joined shows as a failed run without text, which Retry starts (the
+	// joined-run failure issue #484): a joined run's failed lifecycle event does not set the
+	// stream's `error`, and the server's stored status is there also when the run's replay is
+	// gone. Not over an error shown.
+	function showJoinedFailure() {
+		if (generationError == null)
+			failed = { action: { kind: 'run' }, error: new Error('The run failed') };
 	}
 
 	// Forking from this checkpoint replaces the message onwards. The stream's own
@@ -528,6 +566,8 @@
 			// The titler awaits the response and cancels its request on unmount.
 			// `<LangGraph titles={false}>`: the backend has no `/titles` route.
 			if (ctx.titles) void titler.ensureThreadTitle(stream.messages);
+			// The runs the stream joined ended: read them again (see `checkJoinedRuns`).
+			if (joinedRuns.length > 0 && !judged && !actionStarted) void checkJoinedRuns();
 		});
 	});
 
