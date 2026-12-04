@@ -397,6 +397,174 @@ describe('Conversation', () => {
 			expect(runsCancelMock).toHaveBeenCalledOnce();
 		});
 
+		test('a run the stream took as ended is cancelled by Stop, its reply marked stopped', () => {
+			mockModule.mockStreamCallbacks.submit = vi.fn(() => {
+				mockModule.setMessages([
+					{ type: 'human', content: 'Hello', id: 'user-1' },
+					{ type: 'ai', content: 'Partial response', id: 'ai-1' }
+				]);
+				mockModule.setIsLoading(true);
+			});
+			const stop = vi.fn(() => mockModule.setIsLoading(false));
+			mockModule.mockStreamCallbacks.stop = stop;
+			const { api } = renderForApi();
+
+			api.submit('Hello');
+			created('run-1');
+			// A replayed end of an earlier run: the stream reports this run ended, and forgot its
+			// id, while the run goes on. Its Stop cancels nothing and keeps the reply.
+			(
+				vi.mocked(useStream).mock.lastCall![0] as {
+					onCompleted: (info: { runId?: string; reason: string }) => void;
+				}
+			).onCompleted({ runId: 'run-1', reason: 'success' });
+			api.stop();
+
+			expect(stop).toHaveBeenCalledOnce();
+			expect(runsCancelMock).toHaveBeenCalledExactlyOnceWith('test-123', 'run-1');
+			expect(api.messages.map((m) => [m.id, m.type === 'ai' && m.stopped === true])).toEqual([
+				['user-1', false],
+				['ai-1', true]
+			]);
+
+			// A late chunk does not extend the reply marked stopped.
+			mockModule.setMessages([
+				{ type: 'human', content: 'Hello', id: 'user-1' },
+				{ type: 'ai', content: 'Partial response, and more', id: 'ai-1' }
+			]);
+			expect(api.messages[1]).toMatchObject({ text: 'Partial response', stopped: true });
+			// A field write, stopped too, keeps it, also when no AI message follows the last user one.
+			mockModule.setMessages([
+				{ type: 'human', content: 'Hello', id: 'user-1' },
+				{ type: 'ai', content: 'Partial response, and more', id: 'ai-1' },
+				{ type: 'human', content: 'Noted', id: 'user-2' }
+			]);
+			mockModule.setIsLoading(true);
+			api.stop();
+			expect(api.messages[1]).toMatchObject({ text: 'Partial response', stopped: true });
+			// The next chat action clears the mark.
+			mockModule.mockStreamCallbacks.submit = vi.fn();
+			api.submit('Again');
+			expect(api.messages[1]).not.toHaveProperty('stopped', true);
+		});
+
+		test('a regenerate the stream took as ended marks the new reply in the place of the old one', async () => {
+			historyWith('ai-1');
+			mockModule.setMessages([
+				{ type: 'human', content: 'Hello', id: 'user-1' },
+				{ type: 'ai', content: 'Old answer', id: 'ai-1' }
+			]);
+			const submit = vi.fn(() => {
+				mockModule.setMessages([
+					{ type: 'human', content: 'Hello', id: 'user-1' },
+					{ type: 'ai', content: 'New partial', id: 'ai-2' }
+				]);
+				mockModule.setIsLoading(true);
+			});
+			mockModule.mockStreamCallbacks.submit = submit;
+			mockModule.mockStreamCallbacks.stop = vi.fn(() => mockModule.setIsLoading(false));
+			const { api } = renderForApi();
+
+			api.regenerate(api.messages[1]);
+			await waitFor(() => expect(submit).toHaveBeenCalled());
+			created('run-1');
+			(
+				vi.mocked(useStream).mock.lastCall![0] as {
+					onCompleted: (info: { runId?: string; reason: string }) => void;
+				}
+			).onCompleted({ runId: 'run-1', reason: 'success' });
+			api.stop();
+
+			expect(runsCancelMock).toHaveBeenCalledExactlyOnceWith('test-123', 'run-1');
+			expect(api.messages.at(-1)).toMatchObject({ id: 'ai-2', stopped: true });
+		});
+
+		test('a run the stream took as ended, stopped while its tool runs, marks no stored reply', () => {
+			mockModule.mockStreamCallbacks.submit = vi.fn(() => {
+				mockModule.setMessages([
+					{ type: 'human', content: 'Weather?', id: 'user-1' },
+					{
+						type: 'ai',
+						content: 'Let me check.',
+						id: 'ai-1',
+						tool_calls: [{ id: 'call-1', name: 'get_weather', args: { city: 'Delft' } }]
+					}
+				]);
+				mockModule.setIsLoading(true);
+			});
+			mockModule.mockStreamCallbacks.stop = vi.fn(() => mockModule.setIsLoading(false));
+			const { api } = renderForApi();
+
+			api.submit('Weather?');
+			created('run-1');
+			// The checkpoint before the tool runs: the server stored the tool call.
+			mockModule.emitValues({ messages: [{ id: 'user-1' }, { id: 'ai-1' }] });
+			(
+				vi.mocked(useStream).mock.lastCall![0] as {
+					onCompleted: (info: { runId?: string; reason: string }) => void;
+				}
+			).onCompleted({ runId: 'run-1', reason: 'success' });
+			api.stop();
+
+			expect(runsCancelMock).toHaveBeenCalledExactlyOnceWith('test-123', 'run-1');
+			expect(api.messages.find((m) => m.id === 'ai-1')).not.toHaveProperty('stopped', true);
+		});
+
+		test('after a chat run ended, Stop on a queued field write leaves the chat run alone', () => {
+			mockModule.mockStreamCallbacks.submit = vi.fn(() => {
+				mockModule.setMessages([
+					{ type: 'human', content: 'Hello', id: 'user-1' },
+					{ type: 'ai', content: 'Answer', id: 'ai-1' }
+				]);
+				mockModule.setIsLoading(true);
+			});
+			const stop = vi.fn(() => mockModule.setIsLoading(false));
+			mockModule.mockStreamCallbacks.stop = stop;
+			const { api } = renderForApi();
+			const completed = (
+				vi.mocked(useStream).mock.lastCall![0] as {
+					onCompleted: (info: { runId?: string; reason: string }) => void;
+				}
+			).onCompleted;
+
+			api.submit('Hello');
+			created('run-1');
+			// The chat run ends; a field write queued behind it runs next, with its own id.
+			completed({ runId: 'run-1', reason: 'success' });
+			mockModule.setIsLoading(false);
+			mockModule.setIsLoading(true);
+			created('run-2');
+			api.stop();
+
+			// The stream cancels the write's run itself; the ended chat run is left alone.
+			expect(stop).toHaveBeenCalledOnce();
+			expect(runsCancelMock).not.toHaveBeenCalled();
+			expect(api.messages.some((m) => m.type === 'ai' && m.stopped)).toBe(false);
+		});
+
+		test('a run the stream took as ended, stopped before its first reply, marks no reply', () => {
+			mockModule.setMessages([
+				{ type: 'human', content: 'Earlier', id: 'user-0' },
+				{ type: 'ai', content: 'Earlier answer', id: 'ai-0' }
+			]);
+			mockModule.mockStreamCallbacks.submit = vi.fn(() => mockModule.setIsLoading(true));
+			mockModule.mockStreamCallbacks.stop = vi.fn(() => mockModule.setIsLoading(false));
+			const { api } = renderForApi();
+
+			// A run without text: the earlier answer is still the last message.
+			api.submit();
+			created('run-1');
+			(
+				vi.mocked(useStream).mock.lastCall![0] as {
+					onCompleted: (info: { runId?: string; reason: string }) => void;
+				}
+			).onCompleted({ runId: 'run-1', reason: 'success' });
+			api.stop();
+
+			expect(runsCancelMock).toHaveBeenCalledExactlyOnceWith('test-123', 'run-1');
+			expect(api.messages.some((m) => m.type === 'ai' && m.stopped)).toBe(false);
+		});
+
 		test('after the run id arrived, the stream cancels the run itself', () => {
 			mockModule.mockStreamCallbacks.submit = vi.fn(() => mockModule.setIsLoading(true));
 			const stop = vi.fn(() => mockModule.setIsLoading(false));
