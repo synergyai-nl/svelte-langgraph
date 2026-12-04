@@ -50,7 +50,7 @@
 		 * failed history load).
 		 */
 		retry: (() => void) | undefined;
-		/** Stop the in-flight run. */
+		/** Stop the in-flight run and cancel it on the server, also a run joined at mount. */
 		stop: () => void;
 		/**
 		 * Branch-edit a past user message. Resolves `false` when it couldn't: a run is going, or no
@@ -299,6 +299,8 @@
 		stoppedReplies = [];
 		failed = undefined;
 		dismissed = undefined;
+		// From here the stream follows this action's run; Stop no longer cancels the joined ones.
+		joinedRuns = [];
 		actionStarted = true;
 		aiMessageCountAtSubmit = messages.filter((m) => m.type === 'ai').length;
 	}
@@ -389,12 +391,27 @@
 	}
 
 	// Keeps the AI messages after the last user message: the replies of the run being stopped.
+	// The stream cancels only a run it started, so the runs it joined at mount are cancelled here
+	// (the joined-run Stop issue #483), pending ones too: Stop stops the conversation. A Stop on
+	// the joined run before the lookup answered leaves the cancel to the lookup; a send before it
+	// answers leaves the joined run going.
 	function stopGeneration() {
 		if (stream.isLoading) {
 			const lastUser = messages.findLastIndex((m) => m.type === 'user');
 			stoppedReplies = messages.slice(lastUser + 1).filter((m): m is AIMessage => m.type === 'ai');
+			if (!actionStarted) stoppedWhileLooking = true;
 		}
 		void stream.stop();
+		cancelJoinedRuns();
+	}
+
+	// A failed cancel is ignored, as the stream ignores it for its own runs (a server may answer
+	// 404 for a run that ended, the ended-run cancel issue #291), and so is the cancel of a joined
+	// run that ended before a later Stop: the ids stay until a chat action starts, as a pending one
+	// may go on after the first.
+	function cancelJoinedRuns() {
+		for (const runId of joinedRuns)
+			void langGraphClient.runs.cancel(threadId, runId).catch(() => {});
 	}
 
 	// The stream opens a thread whose checkpoint has nodes left to run as busy, and waits for its
@@ -405,6 +422,8 @@
 	// `stopGeneration`: no reply is marked stopped. A failed read leaves the stream as it was.
 	let joinedRuns: string[] = [];
 	let lookedUp = false;
+	// Stop on the joined run while the read is out: the read cancels what it finds.
+	let stoppedWhileLooking = false;
 	const lookup = new AbortController();
 	onDestroy(() => lookup.abort());
 
@@ -416,18 +435,21 @@
 
 	async function lookUpJoinedRuns() {
 		let runs;
+		stoppedWhileLooking = false;
 		try {
 			runs = await langGraphClient.runs.list(threadId, { signal: lookup.signal });
 		} catch (error) {
 			if (!lookup.signal.aborted) console.warn("Could not read the thread's runs", error);
 			return;
 		}
-		// A chat action started meanwhile: the stream follows that run now.
-		if (actionStarted) return;
-		joinedRuns = runs
+		const going = runs
 			.filter((run) => run.status === 'running' || run.status === 'pending')
 			.map((run) => run.run_id);
-		if (joinedRuns.length === 0 && stream.isLoading) void stream.stop();
+		// A chat action started meanwhile: the stream follows that run now.
+		if (actionStarted) return;
+		joinedRuns = going;
+		if (stoppedWhileLooking) cancelJoinedRuns();
+		else if (going.length === 0 && stream.isLoading) void stream.stop();
 	}
 
 	// Forking from this checkpoint replaces the message onwards. The stream's own
