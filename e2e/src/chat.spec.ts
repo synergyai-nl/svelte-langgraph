@@ -273,12 +273,12 @@ test.describe('Retry resends with the same message id', () => {
 		const threadId = new URL(page.url()).pathname.split('/').at(-1);
 		const types = async () => {
 			const res = await makeAuthenticatedRequest(page, `/threads/${threadId}/state`);
-			const messages = (await res.json()).values.messages as Array<{
-				type: string;
-				content: unknown;
-				tool_calls?: unknown[];
-			}>;
-			return messages.map((m) =>
+			// Before the run's first checkpoint the state has no messages yet: an empty list, so
+			// the poll keeps waiting.
+			const messages = (await res.json()).values.messages as
+				| Array<{ type: string; content: unknown; tool_calls?: unknown[] }>
+				| undefined;
+			return (messages ?? []).map((m) =>
 				m.type === 'human' && String(m.content) === message
 					? 'question'
 					: m.type === 'ai' && m.tool_calls?.length
