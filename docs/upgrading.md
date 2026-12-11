@@ -15,6 +15,20 @@ Each entry has this format:
 - **What to do**: numbered steps.
 - **How to check**: one command or request.
 
+## 2026-12-03 — The safe-link check is exported from the client ([#488](https://github.com/synergyai-nl/svelte-langgraph/pull/488))
+
+**What changed.** The client exports `isSafeHref(href)` and `SAFE_LINK_PROTOCOLS` (`svelte-langgraph-client/links.ts`, re-exported from `index.ts`), the check `ChatMessage` applies to links in AI messages (see the safe-link entry of 2026-11-26, #453). `ChatMessage` uses it instead of its own copy. The `chat-core` registry item ships the new `links.ts` and `ChatMessage.svelte`.
+
+**Who is affected.** Apps that render their own message list with the same markdown renderer and copied the check from `ChatMessage`. Apps that added a scheme to `SAFE_LINK_PROTOCOLS` in their copy of `ChatMessage.svelte` must now do so in `links.ts`.
+
+**What to do.**
+
+1. Update `chat-core` (see "Updating" in `apps/frontend/README.md`).
+2. Replace your copy of the check with `import { isSafeHref } from '#lib/svelte-langgraph-client/index.ts'`.
+3. If you allowed another scheme, add it to `SAFE_LINK_PROTOCOLS` in `svelte-langgraph-client/links.ts` instead.
+
+**How to check.** Import `isSafeHref` and `SAFE_LINK_PROTOCOLS` from `#lib/svelte-langgraph-client/index.ts` in your app and run its typecheck.
+
 ## 2026-11-26 — The composer keeps focus through a run ([#479](https://github.com/synergyai-nl/svelte-langgraph/pull/479))
 
 **What changed.** `MessageComposer` no longer disables its input during a run, so focus stays in it and the user can type the next message; Stop replaces Send and Enter sends nothing until the run ends. Pressing Send or Stop moves focus to the input, as the other button replaces the one pressed. On a phone the keyboard now stays up after sending (it used to close because the input was disabled). A draft typed during a run stays when the run fails or is stopped. A message the server never echoed (refused, or stopped before the echo) still goes back into the input, now as its own paragraph ahead of that draft; a whitespace-only draft is replaced. Retry takes the message out and resends it with its id, and leaves the draft; a late echo also takes it out. Three limits: the put-back can land while the user types (the caret moves, and the next keystroke can go into the restored text); sending the merged input sends one new message with a new id, so if the server did store the first text (its echo comes late), both are kept; and a draft that starts with the same text and a blank line counts as the put-back text. Only `disabled` (the history load, in `Conversation`'s default composition) still turns the input off. The item ships the new `MessageComposer.svelte` and `Conversation.svelte`.

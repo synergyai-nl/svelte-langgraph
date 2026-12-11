@@ -230,6 +230,11 @@
 					"target": "svelte-langgraph-client/index.ts"
 				},
 				{
+					"path": "../../packages/client/src/links.ts",
+					"type": "registry:lib",
+					"target": "svelte-langgraph-client/links.ts"
+				},
+				{
 					"path": "../../packages/client/src/schema.ts",
 					"type": "registry:lib",
 					"target": "svelte-langgraph-client/schema.ts"
