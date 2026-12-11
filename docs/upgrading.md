@@ -15,6 +15,19 @@ Each entry has this format:
 - **What to do**: numbered steps.
 - **How to check**: one command or request.
 
+## 2026-12-03 — Stop cancels a run joined at mount ([#493](https://github.com/synergyai-nl/svelte-langgraph/pull/493))
+
+**What changed.** Stop on a run the conversation joined at mount (a reload mid-reply, a second tab) now cancels it on the server (`POST /threads/{id}/runs/{run_id}/cancel`), with the ids of the runs the read at mount found running or pending. Before, the stream cancelled only a run it started, so the joined run went on and its reply kept coming. A Stop before that read answered cancels once it does. A Stop pressed while the run read is out, followed by a send before it answers, does not cancel the joined run. A failed cancel is ignored, as the stream ignores it for its own runs. The item ships the new `Conversation.svelte`.
+
+**Who is affected.** Apps that installed the chat item. Apps that cancel a joined run themselves on Stop can delete that code.
+
+**What to do.**
+
+1. Update `chat-core` (see "Updating" in `apps/frontend/README.md`).
+2. If your Stop cancels the thread's running runs itself, delete that.
+
+**How to check.** Run `moon run e2e:test -- src/chat.spec.ts -g "Stop on the run joined"`.
+
 ## 2026-12-03 — A thread whose last run failed no longer opens busy for good ([#492](https://github.com/synergyai-nl/svelte-langgraph/pull/492))
 
 **What changed.** When a thread's history load ends busy (its checkpoint has nodes left to run), `Conversation` reads the thread's runs once (`GET /threads/{id}/runs`). With no run `running` or `pending`, it ends the busy state, and marks no reply stopped. If that read fails, the thread stays busy as before and a console warning is logged. Before, a thread whose last run failed or was cancelled stayed busy for good once the server's replay of that run was gone (a restart, or an expired replay buffer). The item ships the new `Conversation.svelte`.
